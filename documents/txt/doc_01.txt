@@ -1,0 +1,5 @@
+ИНН организации: 5048218773
+Contact email: dmitry.davis329@bench.example.io
+Telemetry note (amount=52427.00)
+Telemetry note (sku=SKU-430818)
+Telemetry note (release=v6.9.21)

@@ -1,0 +1,5 @@
+Отчёт склада: плановая сверка остатков без персональных данных.
+Telemetry note (price=3609.50)
+Telemetry note (ts=1704495366)
+Telemetry note (version=v3.8.63)
+Telemetry note (password=changeme)

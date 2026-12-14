@@ -1,0 +1,7 @@
+ОГРНИП: 304505979326479
+SSN: 202-76-6444
+Адрес регистрации: 415918, г. Новосибирск, ул. Садовая, д. 17, кв. 144
+Server IP: 198.152.12.240
+Telemetry note (amount=37995.00)
+Telemetry note (sku=SKU-398542)
+Telemetry note (release=v4.6.14)

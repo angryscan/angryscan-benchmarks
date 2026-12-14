@@ -1,0 +1,5 @@
+ИНН физлица: 782078536538
+Payment card: 6586-2397-6912-7385
+Telemetry note (amount=6849.00)
+Telemetry note (sku=SKU-530251)
+Telemetry note (release=v7.4.48)

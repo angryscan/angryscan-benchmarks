@@ -1,0 +1,7 @@
+СНИЛС: 450-683-427 86
+IBAN: CH9395040A13PVKUVWQCG
+Телефон: +7 (383) 913-27-77
+ABA Routing: 057002491
+Telemetry note (amount=18108.00)
+Telemetry note (sku=SKU-568812)
+Telemetry note (release=v4.6.27)

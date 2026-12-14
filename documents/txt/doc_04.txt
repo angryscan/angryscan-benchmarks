@@ -1,0 +1,5 @@
+ОГРН: 5155498267876
+LEI: 365300A4E72XV9XKYU93
+Telemetry note (amount=45067.00)
+Telemetry note (sku=SKU-999017)
+Telemetry note (release=v2.7.31)
