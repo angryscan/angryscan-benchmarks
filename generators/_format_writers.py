@@ -795,18 +795,20 @@ def build_odp_real(
     *,
     optional_importer: Callable[[str], Any] | None = None,
 ) -> bytes:
-    _import_optional("odf.opendocument", "odfpy", optional_importer)
-    from odf.draw import Frame, Page, TextBox
-    from odf.opendocument import OpenDocumentPresentation
-    from odf.text import P
+    odf_opendocument = _import_optional("odf.opendocument", "odfpy", optional_importer)
+    odf_draw = _import_optional("odf.draw", "odfpy", optional_importer)
+    odf_style = _import_optional("odf.style", "odfpy", optional_importer)
+    odf_text = _import_optional("odf.text", "odfpy", optional_importer)
 
-    doc = OpenDocumentPresentation()
+    doc = odf_opendocument.OpenDocumentPresentation()
+    doc.automaticstyles.addElement(odf_style.PageLayout(name="PM1"))
+    doc.masterstyles.addElement(odf_style.MasterPage(name="Standard", pagelayoutname="PM1"))
     for idx, lines in enumerate(slides_lines, start=1):
-        page = Page(name=f"page{idx}")
-        frame = Frame()
-        tb = TextBox()
+        page = odf_draw.Page(name=f"page{idx}", masterpagename="Standard")
+        frame = odf_draw.Frame()
+        tb = odf_draw.TextBox()
         for line in lines:
-            tb.addElement(P(text=line))
+            tb.addElement(odf_text.P(text=line))
         frame.addElement(tb)
         page.addElement(frame)
         doc.presentation.addElement(page)

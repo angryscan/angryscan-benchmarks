@@ -17,6 +17,7 @@ import unittest
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -28,6 +29,7 @@ from _format_writers import (  # noqa: E402
     OLE2_MAGIC,
     ZSTD_MAGIC,
     MissingToolError,
+    build_odp_real,
     build_pdf_complex_real,
     build_pdf_fast_real,
     zstd_compress_rfc8878_raw,
@@ -480,6 +482,101 @@ class DocumentsV2GenerationTests(unittest.TestCase):
                     build_pdf_fast_real(lines, optional_importer=lambda m: fake_modules[m], font_path=missing_ttf)
             finally:
                 fw._UNICODE_TTF_CANDIDATES = orig_candidates
+
+    def test_build_odp_real_sets_master_page_and_masterpagename(self) -> None:
+        page_calls: list[dict[str, Any]] = []
+        master_pages: list[dict[str, Any]] = []
+        page_layouts: list[dict[str, Any]] = []
+        paragraphs: list[str] = []
+
+        class _FakeElement:
+            def __init__(self, kind: str, **kwargs: Any) -> None:
+                self.kind = kind
+                self.kwargs = kwargs
+                self.children: list[Any] = []
+
+            def addElement(self, child: Any) -> None:
+                self.children.append(child)
+
+        class _FakePresentationDoc:
+            def __init__(self) -> None:
+                self.automaticstyles = _FakeElement("automatic-styles")
+                self.masterstyles = _FakeElement("master-styles")
+                self.presentation = _FakeElement("presentation")
+
+            def save(self, buf: io.BytesIO) -> None:
+                buf.write(b"PK\x03\x04FAKE_ODP")
+
+        doc_holder: list[_FakePresentationDoc] = []
+
+        def _new_doc() -> _FakePresentationDoc:
+            d = _FakePresentationDoc()
+            doc_holder.append(d)
+            return d
+
+        def _make_page(**kwargs: Any) -> _FakeElement:
+            page_calls.append(kwargs)
+            return _FakeElement("draw:page", **kwargs)
+
+        def _make_master_page(**kwargs: Any) -> _FakeElement:
+            master_pages.append(kwargs)
+            return _FakeElement("style:master-page", **kwargs)
+
+        def _make_page_layout(**kwargs: Any) -> _FakeElement:
+            page_layouts.append(kwargs)
+            return _FakeElement("style:page-layout", **kwargs)
+
+        def _make_p(*, text: str = "") -> _FakeElement:
+            paragraphs.append(text)
+            return _FakeElement("text:p", text=text)
+
+        fake_modules = {
+            "odf.opendocument": types.SimpleNamespace(OpenDocumentPresentation=_new_doc),
+            "odf.draw": types.SimpleNamespace(
+                Frame=lambda **kw: _FakeElement("draw:frame", **kw),
+                Page=_make_page,
+                TextBox=lambda **kw: _FakeElement("draw:text-box", **kw),
+            ),
+            "odf.style": types.SimpleNamespace(
+                MasterPage=_make_master_page,
+                PageLayout=_make_page_layout,
+            ),
+            "odf.text": types.SimpleNamespace(P=_make_p),
+        }
+
+        slides = [["Слайд 1: строка 1", "Слайд 1: строка 2"], ["Слайд 2: строка 1"]]
+        out = build_odp_real(slides, optional_importer=lambda m: fake_modules[m])
+        self.assertEqual(out, b"PK\x03\x04FAKE_ODP")
+        self.assertEqual(len(doc_holder), 1)
+        doc = doc_holder[0]
+        self.assertEqual(page_layouts, [{"name": "PM1"}])
+        self.assertEqual(master_pages, [{"name": "Standard", "pagelayoutname": "PM1"}])
+        self.assertEqual(len(doc.automaticstyles.children), 1)
+        self.assertEqual(len(doc.masterstyles.children), 1)
+        self.assertEqual(
+            page_calls,
+            [
+                {"name": "page1", "masterpagename": "Standard"},
+                {"name": "page2", "masterpagename": "Standard"},
+            ],
+        )
+        self.assertEqual(len(doc.presentation.children), 2)
+        self.assertEqual(paragraphs, ["Слайд 1: строка 1", "Слайд 1: строка 2", "Слайд 2: строка 1"])
+
+        try:
+            import odf.opendocument  # type: ignore[import-not-found]  # noqa: F401
+        except ImportError:
+            pass
+        else:
+            real_odp = build_odp_real(slides)
+            with zipfile.ZipFile(io.BytesIO(real_odp), "r") as zf:
+                self.assertEqual(zf.read("mimetype"), b"application/vnd.oasis.opendocument.presentation")
+                content_xml = zf.read("content.xml").decode("utf-8")
+                styles_xml = zf.read("styles.xml").decode("utf-8")
+                self.assertIn('draw:master-page-name="Standard"', content_xml)
+                self.assertIn("Слайд 1: строка 1", content_xml)
+                self.assertIn('style:name="Standard"', styles_xml)
+                self.assertIn('style:page-layout-name="PM1"', styles_xml)
 
     def test_msg_fixture_when_present_uses_clean_noise_expectations(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
