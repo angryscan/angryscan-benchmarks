@@ -36,6 +36,8 @@ class CalibrateLlrTests(unittest.TestCase):
                 calibrate_llr.main(["--help"])
         self.assertEqual(ctx.exception.code, 0)
         self.assertIn("--scores", buf.getvalue())
+        self.assertIn("--tier", buf.getvalue())
+        self.assertIn("--packs-dir", buf.getvalue())
 
     def test_refuses_holdout_in_scores(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -46,6 +48,8 @@ class CalibrateLlrTests(unittest.TestCase):
                 [
                     {
                         "case_id": "c1",
+                        "provenance_tier": "tier_a",
+                        "eval_only": False,
                         "split": "train",
                         "medium": "text",
                         "profile": "balanced",
@@ -59,6 +63,8 @@ class CalibrateLlrTests(unittest.TestCase):
                     },
                     {
                         "case_id": "c_hold",
+                        "provenance_tier": "tier_a",
+                        "eval_only": False,
                         "split": "holdout",
                         "medium": "text",
                         "profile": "balanced",
@@ -82,6 +88,11 @@ class CalibrateLlrTests(unittest.TestCase):
             self.assertNotEqual(rc, 0)
             self.assertIn(calibrate_llr.HOLDOUT_REFUSAL_MSG, err_buf.getvalue())
 
+            err_buf_s = io.StringIO()
+            with contextlib.redirect_stderr(err_buf_s):
+                rc_s = calibrate_llr.main(["--tier", "s", "--scores", str(scores_path)])
+            self.assertNotEqual(rc_s, 0)
+
     def test_refuses_holdout_in_splits_dir_and_jsonl_cases(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -91,6 +102,8 @@ class CalibrateLlrTests(unittest.TestCase):
                 [
                     {
                         "case_id": "c1",
+                        "provenance_tier": "tier_a",
+                        "eval_only": False,
                         "split": "train",
                         "medium": "text",
                         "profile": "balanced",
@@ -111,6 +124,8 @@ class CalibrateLlrTests(unittest.TestCase):
                 [
                     {
                         "id": "h1",
+                        "provenance_tier": "tier_a",
+                        "eval_only": False,
                         "split": "holdout",
                         "medium": "text",
                         "text": "abc",
@@ -135,6 +150,8 @@ class CalibrateLlrTests(unittest.TestCase):
                 [
                     {
                         "id": "h2",
+                        "provenance_tier": "tier_a",
+                        "eval_only": False,
                         "split": "holdout",
                         "medium": "text",
                         "text": "xyz",
@@ -160,6 +177,8 @@ class CalibrateLlrTests(unittest.TestCase):
                 [
                     {
                         "id": "t1",
+                        "provenance_tier": "tier_a",
+                        "eval_only": False,
                         "split": "train",
                         "medium": "text",
                         "text": "a@b.io",
@@ -172,6 +191,8 @@ class CalibrateLlrTests(unittest.TestCase):
                 [
                     {
                         "id": "d1",
+                        "provenance_tier": "tier_a",
+                        "eval_only": False,
                         "split": "dev",
                         "medium": "text",
                         "text": "c@d.io",
@@ -192,6 +213,8 @@ class CalibrateLlrTests(unittest.TestCase):
                 [
                     {
                         "id": "inn_1",
+                        "provenance_tier": "tier_a",
+                        "eval_only": False,
                         "split": "train",
                         "medium": "record",
                         "fields": [{"name": "inn", "value": "7712345671"}],
@@ -199,6 +222,8 @@ class CalibrateLlrTests(unittest.TestCase):
                     },
                     {
                         "id": "inn_2",
+                        "provenance_tier": "tier_a",
+                        "eval_only": False,
                         "split": "train",
                         "medium": "text",
                         "text": "ИНН 5048218773",
@@ -206,6 +231,8 @@ class CalibrateLlrTests(unittest.TestCase):
                     },
                     {
                         "id": "inn_missed",
+                        "provenance_tier": "tier_a",
+                        "eval_only": False,
                         "split": "train",
                         "medium": "text",
                         "text": "код 6342059505",
@@ -213,6 +240,8 @@ class CalibrateLlrTests(unittest.TestCase):
                     },
                     {
                         "id": "snils_1",
+                        "provenance_tier": "tier_a",
+                        "eval_only": False,
                         "split": "train",
                         "medium": "text",
                         "text": "СНИЛС 112-233-445 95",
@@ -220,6 +249,8 @@ class CalibrateLlrTests(unittest.TestCase):
                     },
                     {
                         "id": "snils_2",
+                        "provenance_tier": "tier_a",
+                        "eval_only": False,
                         "split": "train",
                         "medium": "text",
                         "text": "СНИЛС 112-233-445 96",
@@ -227,6 +258,8 @@ class CalibrateLlrTests(unittest.TestCase):
                     },
                     {
                         "id": "email_1",
+                        "provenance_tier": "tier_a",
+                        "eval_only": False,
                         "split": "train",
                         "medium": "text",
                         "text": "user@bench.example.io",
@@ -239,14 +272,14 @@ class CalibrateLlrTests(unittest.TestCase):
             # ru.snils: 1 TP (conf 0.95), 0 FP, 1 FN
             # pii.email: 1 TP (conf 0.95), 0 FP, 0 FN -> healthy
             scores_rows = [
-                {"case_id": "inn_1", "split": "train", "medium": "record", "profile": "balanced", "detector_key": "ru.inn.10", "is_tp": True, "confidence": 0.92, "confidence_bp": 9200, "start": 0, "end": 10, "field_index": 0},
-                {"case_id": "inn_2", "split": "train", "medium": "text", "profile": "balanced", "detector_key": "ru.inn.10", "is_tp": True, "confidence": 0.92, "confidence_bp": 9200, "start": 7, "end": 17, "field_index": None},
-                {"case_id": "noise_r1", "split": "train", "medium": "record", "profile": "balanced", "detector_key": "ru.inn.10", "is_tp": False, "confidence": 0.88, "confidence_bp": 8800, "start": 0, "end": 10, "field_index": 0},
-                {"case_id": "noise_r2", "split": "train", "medium": "record", "profile": "balanced", "detector_key": "ru.inn.10", "is_tp": False, "confidence": 0.88, "confidence_bp": 8800, "start": 0, "end": 10, "field_index": 0},
-                {"case_id": "noise_r3", "split": "train", "medium": "record", "profile": "balanced", "detector_key": "ru.inn.10", "is_tp": False, "confidence": 0.88, "confidence_bp": 8800, "start": 0, "end": 10, "field_index": 0},
-                {"case_id": "noise_r4", "split": "train", "medium": "record", "profile": "balanced", "detector_key": "ru.inn.10", "is_tp": False, "confidence": 0.88, "confidence_bp": 8800, "start": 0, "end": 10, "field_index": 0},
-                {"case_id": "snils_1", "split": "train", "medium": "text", "profile": "balanced", "detector_key": "ru.snils", "is_tp": True, "confidence": 0.95, "confidence_bp": 9500, "start": 11, "end": 25, "field_index": None},
-                {"case_id": "email_1", "split": "train", "medium": "text", "profile": "balanced", "detector_key": "pii.email", "is_tp": True, "confidence": 0.95, "confidence_bp": 9500, "start": 0, "end": 21, "field_index": None},
+                {"case_id": "inn_1", "provenance_tier": "tier_a", "eval_only": False, "split": "train", "medium": "record", "profile": "balanced", "detector_key": "ru.inn.10", "is_tp": True, "confidence": 0.92, "confidence_bp": 9200, "start": 0, "end": 10, "field_index": 0},
+                {"case_id": "inn_2", "provenance_tier": "tier_a", "eval_only": False, "split": "train", "medium": "text", "profile": "balanced", "detector_key": "ru.inn.10", "is_tp": True, "confidence": 0.92, "confidence_bp": 9200, "start": 7, "end": 17, "field_index": None},
+                {"case_id": "noise_r1", "provenance_tier": "tier_a", "eval_only": False, "split": "train", "medium": "record", "profile": "balanced", "detector_key": "ru.inn.10", "is_tp": False, "confidence": 0.88, "confidence_bp": 8800, "start": 0, "end": 10, "field_index": 0},
+                {"case_id": "noise_r2", "provenance_tier": "tier_a", "eval_only": False, "split": "train", "medium": "record", "profile": "balanced", "detector_key": "ru.inn.10", "is_tp": False, "confidence": 0.88, "confidence_bp": 8800, "start": 0, "end": 10, "field_index": 0},
+                {"case_id": "noise_r3", "provenance_tier": "tier_a", "eval_only": False, "split": "train", "medium": "record", "profile": "balanced", "detector_key": "ru.inn.10", "is_tp": False, "confidence": 0.88, "confidence_bp": 8800, "start": 0, "end": 10, "field_index": 0},
+                {"case_id": "noise_r4", "provenance_tier": "tier_a", "eval_only": False, "split": "train", "medium": "record", "profile": "balanced", "detector_key": "ru.inn.10", "is_tp": False, "confidence": 0.88, "confidence_bp": 8800, "start": 0, "end": 10, "field_index": 0},
+                {"case_id": "snils_1", "provenance_tier": "tier_a", "eval_only": False, "split": "train", "medium": "text", "profile": "balanced", "detector_key": "ru.snils", "is_tp": True, "confidence": 0.95, "confidence_bp": 9500, "start": 11, "end": 25, "field_index": None},
+                {"case_id": "email_1", "provenance_tier": "tier_a", "eval_only": False, "split": "train", "medium": "text", "profile": "balanced", "detector_key": "pii.email", "is_tp": True, "confidence": 0.95, "confidence_bp": 9500, "start": 0, "end": 21, "field_index": None},
             ]
             scores_path = tmp_path / "scores.jsonl"
             _write_jsonl(scores_path, scores_rows)
@@ -258,32 +291,43 @@ class CalibrateLlrTests(unittest.TestCase):
             expected_brier = (2 * (0.08 ** 2) + 4 * (0.88 ** 2) + 2 * (0.05 ** 2)) / 8.0
 
             report_obj = {
-                "files_count": 1,
-                "cases_count": 6,
-                "active_detectors": 3,
-                "summary": {
-                    "tp": 4,
-                    "fp": 4,
-                    "fn_count": 2,
-                    "precision": 0.5,
-                    "recall": 4 / 6,
-                    "f1": (2 * 0.5 * (4 / 6)) / (0.5 + 4 / 6),
-                    "blocking_fp": 4,
+                "provenance_tier": "tier_a",
+                "eval_only": False,
+                "splits_evaluated": ["train"],
+                "headline": {
+                    "profiles": {
+                        "balanced": {
+                            "exact": {
+                                "micro": {
+                                    "tp": 4,
+                                    "fp": 4,
+                                    "fn": 2,
+                                    "precision": 0.5,
+                                    "recall": 4 / 6,
+                                    "f1": (2 * 0.5 * (4 / 6)) / (0.5 + 4 / 6),
+                                }
+                            }
+                        }
+                    },
+                    "by_detector_profile_medium": {
+                        "ru.inn.10": {
+                            "balanced": {
+                                "record": {"exact": {"tp": 1, "fp": 4, "fn": 0}},
+                                "text": {"exact": {"tp": 1, "fp": 0, "fn": 1}},
+                            }
+                        },
+                        "ru.snils": {
+                            "balanced": {
+                                "text": {"exact": {"tp": 1, "fp": 0, "fn": 1}},
+                            }
+                        },
+                        "pii.email": {
+                            "balanced": {
+                                "text": {"exact": {"tp": 1, "fp": 0, "fn": 0}},
+                            }
+                        },
+                    },
                 },
-                "per_detector": {
-                    "ru.inn.10": {"tp": 2, "fp": 4, "fn_count": 1, "precision": 2 / 6, "recall": 2 / 3, "f1": 4 / 9},
-                    "ru.snils": {"tp": 1, "fp": 0, "fn_count": 1, "precision": 1.0, "recall": 0.5, "f1": 2 / 3},
-                    "pii.email": {"tp": 1, "fp": 0, "fn_count": 0, "precision": 1.0, "recall": 1.0, "f1": 1.0},
-                },
-                "ece": expected_ece,
-                "brier_score": expected_brier,
-                "negative_bytes": 0,
-                "negative_fp": 0,
-                "negative_fp_per_mib": None,
-                "misses": [],
-                "parity_mismatches": [],
-                "subsets": [],
-                "passed": False,
             }
             report_path = tmp_path / "report.json"
             report_path.write_text(json.dumps(report_obj), encoding="utf-8")
@@ -353,6 +397,61 @@ class CalibrateLlrTests(unittest.TestCase):
             self.assertEqual(rc_txt, 0)
             self.assertIn("ru.inn.10", txt_buf.getvalue())
             self.assertIn("REDUCE(", txt_buf.getvalue())
+
+    def test_tier_s_flag_works_with_repo_splits_and_corpus_cli_report(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            scores_path = tmp_path / "tier_s_scores.jsonl"
+            _write_jsonl(
+                scores_path,
+                [
+                    {
+                        "case_id": "train_ru_inn_10_t0",
+                        "split": "train",
+                        "medium": "text",
+                        "profile": "balanced",
+                        "detector_key": "ru.inn.10",
+                        "is_tp": True,
+                        "confidence": 0.94,
+                        "confidence_bp": 9400,
+                        "start": 0,
+                        "end": 10,
+                        "field_index": None,
+                    }
+                ],
+            )
+            corpus_report = {
+                "files_count": 10,
+                "cases_count": 1,
+                "summary": {"tp": 1, "fp": 0, "fn_count": 0, "precision": 1.0, "recall": 1.0, "f1": 1.0},
+                "per_detector": {
+                    "ru.inn.10": {"tp": 1, "fp": 0, "fn_count": 0, "precision": 1.0, "recall": 1.0, "f1": 1.0}
+                },
+            }
+            report_path = tmp_path / "corpus_report.json"
+            report_path.write_text(json.dumps(corpus_report), encoding="utf-8")
+
+            stdout_buf = io.StringIO()
+            with contextlib.redirect_stdout(stdout_buf):
+                rc = calibrate_llr.main(
+                    [
+                        "--tier",
+                        "s",
+                        "--scores",
+                        str(scores_path),
+                        "--report",
+                        str(report_path),
+                        "--splits-dir",
+                        str(REPO_ROOT / "splits"),
+                        "--format",
+                        "json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            res = json.loads(stdout_buf.getvalue())
+            self.assertEqual(res["tier_mode"], "tier_s")
+            self.assertEqual(res["splits_loaded"], ["dev", "train"])
+            self.assertGreater(res["cases_loaded"], 0)
 
 
 class EvalDocumentsTests(unittest.TestCase):
@@ -524,6 +623,92 @@ class EvalDocumentsTests(unittest.TestCase):
             self.assertIn(".txt", text_out)
             self.assertIn(".pdf", text_out)
             self.assertIn("Negative Trap Hits", text_out)
+
+    def test_tier_s_documents_dir_and_manifest_pass_guards(self) -> None:
+        docs_dir = REPO_ROOT / "documents"
+        manifest_path = docs_dir / "manifest.jsonl"
+        eval_documents.validate_documents_tree(docs_dir)
+        entries = eval_documents.load_manifest(manifest_path, documents_dir=docs_dir)
+        self.assertGreaterEqual(len(entries), 84)
+
+    def test_blocks_cache_tier_abc_paths_provenance_and_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cache_dir = tmp_path / ".cache" / "documents_v2"
+            cache_dir.mkdir(parents=True)
+            (cache_dir / "secret.txt").write_text("real data", encoding="utf-8")
+            _write_jsonl(
+                cache_dir / "manifest.jsonl",
+                [{"rel_path": "secret.txt", "format": "txt", "expected_values": []}],
+            )
+
+            # 1) Direct forbidden paths in CLI (--docs-dir / --documents-dir / --manifest)
+            for forbidden_name in (
+                ".cache/documents_v2",
+                "tier_a",
+                "tier_b",
+                "tier_c",
+                "hosted_splits",
+                "documents_v2",
+                "local_corpus",
+                "byod",
+            ):
+                bad_dir = tmp_path / forbidden_name
+                bad_dir.mkdir(parents=True, exist_ok=True)
+                bad_manifest = bad_dir / "manifest.jsonl"
+                _write_jsonl(bad_manifest, [{"rel_path": "doc.txt", "format": "txt", "expected_values": []}])
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    rc = eval_documents.main(
+                        ["--docs-dir", str(bad_dir), "--manifest", str(bad_manifest)]
+                    )
+                self.assertNotEqual(rc, 0, msg=f"eval_documents failed to block {forbidden_name}")
+                self.assertIn("Tier S", err_buf.getvalue())
+
+            # 2) Symlink inside documents/ pointing into .cache/ must be rejected after Path.resolve()
+            docs_dir = tmp_path / "documents"
+            (docs_dir / "txt").mkdir(parents=True)
+            (docs_dir / "txt" / "doc_01.txt").write_text("synth", encoding="utf-8")
+            manifest_path = docs_dir / "manifest.jsonl"
+            _write_jsonl(
+                manifest_path,
+                [{"rel_path": "txt/doc_01.txt", "format": "txt", "expected_values": []}],
+            )
+            symlink_file = docs_dir / "txt" / "leak.txt"
+            symlink_file.symlink_to(cache_dir / "secret.txt")
+
+            with self.assertRaises(eval_documents.TierPolicyError):
+                eval_documents.validate_documents_tree(docs_dir)
+
+            err_sym = io.StringIO()
+            with contextlib.redirect_stderr(err_sym):
+                rc_sym = eval_documents.main(
+                    ["--documents-dir", str(docs_dir), "--manifest", str(manifest_path)]
+                )
+            self.assertNotEqual(rc_sym, 0)
+
+            # 3) Symlinked manifest pointing into .cache/ must be rejected
+            symlink_file.unlink()
+            manifest_link = tmp_path / "manifest_link.jsonl"
+            manifest_link.symlink_to(cache_dir / "manifest.jsonl")
+            with self.assertRaises(eval_documents.TierPolicyError):
+                eval_documents.load_manifest(manifest_link)
+
+            # 4) Provenance Tier A/B/C or eval_only=true inside manifest must be rejected
+            for bad_meta in (
+                {"provenance_tier": "tier_a"},
+                {"provenance_tier": "tier_b"},
+                {"provenance_tier": "tier_c"},
+                {"eval_only": True},
+                {"origin": "real_hosted_injection"},
+            ):
+                bad_m = docs_dir / "bad_manifest.jsonl"
+                _write_jsonl(
+                    bad_m,
+                    [{"rel_path": "txt/doc_01.txt", "format": "txt", "expected_values": [], **bad_meta}],
+                )
+                with self.assertRaises(eval_documents.TierPolicyError):
+                    eval_documents.load_manifest(bad_m, documents_dir=docs_dir)
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -21,6 +22,99 @@ DEFAULT_PACKS = Path("/home/stellalupus/work/ads/angryscan-detectors/dist")
 DEFAULT_PUBKEY = Path("/home/stellalupus/work/ads/angryscan-detectors/dist/ci.pub")
 DEFAULT_DOCUMENTS_DIR = REPO_ROOT / "documents"
 DEFAULT_MANIFEST = DEFAULT_DOCUMENTS_DIR / "manifest.jsonl"
+
+FORBIDDEN_TIER_S_PATH_PARTS: frozenset[str] = frozenset(
+    {
+        ".cache",
+        "tier_a",
+        "tier_b",
+        "tier_c",
+        "hosted_splits",
+        "documents_v2",
+        "local_corpus",
+        "byod",
+    }
+)
+_FORBIDDEN_TOKEN_RE = re.compile(
+    r"(?:^|[._-])(tier_a|tier_b|tier_c|hosted_splits|documents_v2|local_corpus|byod)(?:$|[._-])"
+)
+FORBIDDEN_ORIGINS: frozenset[str] = frozenset(
+    {
+        "host_gold",
+        "real_hosted_injection",
+        "real_court_cases",
+        "real_news_wikinews",
+        "real_news_chaskor_wikinews",
+        "real_code_regex_obfuscated",
+        "real_oss_code",
+        "real_zh_ner",
+        "real_system_logs",
+        "valid_synthetic",
+        "local_byod",
+    }
+)
+
+
+class TierPolicyError(ValueError):
+    """Raised when a non-Tier-S path or Tier A/B/C provenance is passed to eval_documents.py."""
+
+
+def _check_path_parts(path: Path, *, label: str) -> None:
+    for part in path.parts:
+        pl = part.lower()
+        if pl in FORBIDDEN_TIER_S_PATH_PARTS or _FORBIDDEN_TOKEN_RE.search(pl):
+            raise TierPolicyError(
+                f"refusing non-Tier-S {label} {str(path)!r}: eval_documents.py is restricted strictly to Tier S documents/"
+            )
+
+
+def validate_tier_s_path(path: Path, *, label: str = "input path") -> Path:
+    """Validate both raw and resolved path (following symlinks) against forbidden .cache/ and Tier A/B/C locations."""
+    abs_path = path.absolute()
+    _check_path_parts(abs_path, label=label)
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise TierPolicyError(f"refusing unresolvable {label} {str(path)!r}: {exc}") from exc
+    _check_path_parts(resolved, label=f"resolved {label}")
+    return resolved
+
+
+def validate_tier_s_metadata(obj: dict[str, Any], *, context: str) -> None:
+    """Reject records carrying Tier A/B/C provenance metadata or eval_only=true."""
+    for field_name in ("provenance_tier", "tier"):
+        raw_tier = obj.get(field_name)
+        if raw_tier is not None:
+            norm = str(raw_tier).strip().lower()
+            if norm != "tier_s":
+                raise TierPolicyError(
+                    f"{context}: refusing {field_name}={raw_tier!r} (eval_documents.py only accepts Tier S)"
+                )
+    if obj.get("eval_only") is True:
+        raise TierPolicyError(f"{context}: refusing eval_only=true record in Tier S eval_documents.py")
+    raw_source_id = obj.get("source_id")
+    if isinstance(raw_source_id, str) and raw_source_id.strip().lower() in {"local_corpus", "byod"}:
+        raise TierPolicyError(f"{context}: refusing source_id={raw_source_id!r} in Tier S eval_documents.py")
+    raw_origin = obj.get("origin")
+    if isinstance(raw_origin, str) and raw_origin.strip().lower() in FORBIDDEN_ORIGINS:
+        raise TierPolicyError(f"{context}: refusing real/hosted origin={raw_origin!r} in Tier S eval_documents.py")
+
+
+def validate_documents_tree(documents_dir: Path) -> None:
+    """Ensure documents_dir and every file/symlink inside it stay inside Tier S and never resolve to .cache/ or Tier A/B/C."""
+    docs_res = validate_tier_s_path(documents_dir, label="--documents-dir")
+    if not documents_dir.is_dir():
+        return
+    for root, dirnames, filenames in os.walk(documents_dir, followlinks=False):
+        root_path = Path(root)
+        for name in dirnames + filenames:
+            item = root_path / name
+            item_res = validate_tier_s_path(item, label="document entry")
+            if item.is_symlink():
+                if item_res != docs_res and docs_res not in item_res.parents:
+                    raise TierPolicyError(
+                        f"refusing symlink {str(item)!r} escaping documents directory to {str(item_res)!r}"
+                    )
 
 FORMATS_ORDER: tuple[str, ...] = (
     "txt",
@@ -125,8 +219,11 @@ def resolve_source_uri_to_rel_path(source_uri: str, documents_dir: Path) -> str:
     return Path(raw_path_str).as_posix()
 
 
-def load_manifest(manifest_path: Path) -> list[dict[str, Any]]:
-    """Load documents/manifest.jsonl entries."""
+def load_manifest(manifest_path: Path, *, documents_dir: Path | None = None) -> list[dict[str, Any]]:
+    """Load documents/manifest.jsonl entries after enforcing Tier S path and provenance guards."""
+    validate_tier_s_path(manifest_path, label="--manifest")
+    if documents_dir is not None:
+        validate_tier_s_path(documents_dir, label="--documents-dir")
     if not manifest_path.is_file():
         raise FileNotFoundError(f"manifest file not found: {manifest_path}")
     entries: list[dict[str, Any]] = []
@@ -138,12 +235,19 @@ def load_manifest(manifest_path: Path) -> list[dict[str, Any]]:
             obj = json.loads(stripped)
             if not isinstance(obj, dict) or not isinstance(obj.get("rel_path"), str):
                 raise ValueError(f"{manifest_path}:{line_no}: invalid manifest entry")
+            ctx = f"{manifest_path}:{line_no}"
+            validate_tier_s_metadata(obj, context=ctx)
+            rel_p = Path(obj["rel_path"])
+            _check_path_parts(rel_p, label=f"{ctx} rel_path")
+            if documents_dir is not None:
+                validate_tier_s_path(documents_dir / rel_p, label=f"{ctx} document path")
             entries.append(obj)
     return entries
 
 
 def load_exported_findings(export_jsonl_path: Path) -> list[dict[str, Any]]:
     """Load ExportFindingDto JSONL records produced by `angryscan export --format jsonl`."""
+    validate_tier_s_path(export_jsonl_path, label="export JSONL")
     if not export_jsonl_path.is_file():
         raise FileNotFoundError(f"exported JSONL file not found: {export_jsonl_path}")
     findings: list[dict[str, Any]] = []
@@ -155,6 +259,7 @@ def load_exported_findings(export_jsonl_path: Path) -> list[dict[str, Any]]:
             obj = json.loads(stripped)
             if not isinstance(obj, dict):
                 raise ValueError(f"{export_jsonl_path}:{line_no}: finding line must be an object")
+            validate_tier_s_metadata(obj, context=f"{export_jsonl_path}:{line_no}")
             findings.append(obj)
     return findings
 
@@ -177,18 +282,29 @@ def evaluate_documents(
     manifest_path: Path | None = None,
 ) -> dict[str, Any]:
     """Match exported findings against manifest.jsonl and aggregate metrics."""
+    validate_tier_s_path(documents_dir, label="--documents-dir")
+    if manifest_path is not None:
+        validate_tier_s_path(manifest_path, label="--manifest")
+
     manifest_rel: str | None = None
     if manifest_path is not None:
         manifest_rel = resolve_source_uri_to_rel_path(str(manifest_path.resolve()), documents_dir)
 
     manifest_by_rel: dict[str, dict[str, Any]] = {}
-    for entry in manifest_entries:
-        rel = Path(entry["rel_path"]).as_posix()
+    for idx, entry in enumerate(manifest_entries):
+        validate_tier_s_metadata(entry, context=f"manifest_entries[{idx}]")
+        rel_p = Path(entry["rel_path"])
+        _check_path_parts(rel_p, label=f"manifest_entries[{idx}] rel_path")
+        validate_tier_s_path(documents_dir / rel_p, label=f"manifest_entries[{idx}] document path")
+        rel = rel_p.as_posix()
         manifest_by_rel[rel] = entry
 
     findings_by_rel: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for finding in exported_findings:
+    for idx, finding in enumerate(exported_findings):
+        validate_tier_s_metadata(finding, context=f"exported_findings[{idx}]")
         src_uri = str(finding.get("source_uri") or "")
+        if src_uri:
+            _check_path_parts(Path(_file_uri_to_path_str(src_uri)), label=f"exported_findings[{idx}] source_uri")
         rel = resolve_source_uri_to_rel_path(src_uri, documents_dir)
         if manifest_rel is not None and rel == manifest_rel:
             # Skip findings inside manifest.jsonl itself when manifest lives inside documents_dir.
@@ -382,6 +498,10 @@ def run_eval(
     manifest_path: Path,
 ) -> dict[str, Any]:
     """Execute angryscan scan + export in an isolated temp workspace and evaluate against manifest."""
+    validate_tier_s_path(documents_dir, label="--documents-dir")
+    validate_tier_s_path(manifest_path, label="--manifest")
+    validate_documents_tree(documents_dir)
+
     if not bin_path.is_file():
         raise FileNotFoundError(f"angryscan binary not found: {bin_path}")
     if not documents_dir.is_dir():
@@ -393,7 +513,7 @@ def run_eval(
         if not pk.exists():
             raise FileNotFoundError(f"pubkey path not found: {pk}")
 
-    manifest_entries = load_manifest(manifest_path)
+    manifest_entries = load_manifest(manifest_path, documents_dir=documents_dir)
 
     pack_flags: list[str] = []
     for p in pack_paths:
@@ -532,9 +652,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--documents-dir",
+        "--docs-dir",
+        dest="documents_dir",
         type=Path,
         default=DEFAULT_DOCUMENTS_DIR,
-        help=f"Directory of test documents (default: {DEFAULT_DOCUMENTS_DIR}).",
+        help=f"Directory of Tier S test documents (default: {DEFAULT_DOCUMENTS_DIR}).",
     )
     parser.add_argument(
         "--manifest",
@@ -564,7 +686,10 @@ def main(argv: list[str] | None = None) -> int:
             documents_dir=args.documents_dir,
             manifest_path=args.manifest,
         )
-    except (FileNotFoundError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
+    except TierPolicyError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except (PermissionError, FileNotFoundError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
