@@ -199,7 +199,7 @@ provenance_tier = "tier_a"
 license = "Public Domain (17 U.S.C. 105)"
 eval_only = false
 origin = "real_us_gov_public_domain"
-fetch_kind = "http_download"
+fetch_kind = "portal_discovery"
 url = "https://www.ffiec.gov/NPW"
 pin = "CSV_ATTRIBUTES_ACTIVE:ID_ABA_PRIM"
 commit = ""
@@ -219,7 +219,7 @@ provenance_tier = "tier_a"
 license = "Public Domain (17 U.S.C. 105)"
 eval_only = false
 origin = "real_us_gov_public_domain"
-fetch_kind = "http_download"
+fetch_kind = "portal_discovery"
 url = "https://download.cms.gov/nppes/"
 pin = "NPPES_Data_Dissemination_latest"
 commit = ""
@@ -240,7 +240,7 @@ provenance_tier = "tier_a"
 license = "Public Domain (17 U.S.C. 105)"
 eval_only = false
 origin = "real_us_gov_public_domain"
-fetch_kind = "http_download"
+fetch_kind = "portal_discovery"
 url = "https://www.fdic.gov/"
 pin = "fdic-institutions-latest"
 commit = ""
@@ -261,7 +261,7 @@ provenance_tier = "tier_a"
 license = "Public Domain (17 U.S.C. 105)"
 eval_only = false
 origin = "real_us_gov_public_domain"
-fetch_kind = "http_download"
+fetch_kind = "portal_discovery"
 url = "https://www.irs.gov/charities-non-profits/exempt-organizations-business-master-file-extract-eo-bmf"
 pin = "eo_bmf_latest"
 commit = ""
@@ -310,7 +310,7 @@ provenance_tier = "tier_a"
 license = "Public Domain (17 U.S.C. 105)"
 eval_only = false
 origin = "real_us_gov_public_domain"
-fetch_kind = "http_download"
+fetch_kind = "portal_discovery"
 url = "https://sanctionslist.ofac.treas.gov/"
 pin = "ofac-sdn-latest"
 commit = ""
@@ -332,7 +332,7 @@ attribution_required = true
 attribution_text = "ФНС России (nalog.gov.ru/opendata), открытые данные согласно 8-ФЗ от 09.02.2009."
 eval_only = true
 origin = "real_ru_gov_open_data"
-fetch_kind = "ru_opendata_xml_passport"
+fetch_kind = "portal_discovery"
 url = "https://www.nalog.gov.ru/opendata/"
 pin = "fns-opendata-ul-xml-passport"
 commit = ""
@@ -350,7 +350,7 @@ schema_scope = [
   "ru.ogrn",
   "ru.legal_entity_name",
 ]
-notes = "Strictly UL-only: drop 12-digit INN, 15-digit OGRNIP, and IP/FL entries; requires valid TLS or --ru-ca-bundle."
+notes = "Portal discovery or explicit --passport-url <meta.xml>; strictly UL-only: drop 12-digit INN, 15-digit OGRNIP, and IP/FL entries; requires valid TLS or --ru-ca-bundle."
 
 [[sources]]
 id = "cbr_bik_ed807"
@@ -362,7 +362,7 @@ attribution_required = true
 attribution_text = "Банк России (cbr.ru/PSystem/system_p/), открытые данные согласно 8-ФЗ от 09.02.2009."
 eval_only = true
 origin = "real_ru_gov_open_data"
-fetch_kind = "ru_opendata_xml_passport"
+fetch_kind = "portal_discovery"
 url = "https://www.cbr.ru/PSystem/system_p/"
 pin = "ED807_XML_bic"
 commit = ""
@@ -371,14 +371,14 @@ snapshot_date = "2025-01-01"
 trust_remote_code = false
 allow_as_injection_host = false
 ru_ul_only = true
-xml_passport_required = true
+xml_passport_required = false
 tls_verify = true
 schema_scope_mode = "whitelist"
 schema_scope = [
   "ru.bank_account_le",
   "ru.legal_entity_name",
 ]
-notes = "CBR ED807 correspondent accounts and BIK financial reference; requires valid TLS or --ru-ca-bundle."
+notes = "CBR ED807 / XML_bic.asp correspondent accounts and BIK financial reference (portal discovery, not 8-FZ meta.xml); requires valid TLS or --ru-ca-bundle."
 
 [[sources]]
 id = "rosobrnadzor_fbdrl"
@@ -390,7 +390,7 @@ attribution_required = true
 attribution_text = "Рособрнадзор (7701537808-FBDRL), открытые данные согласно 8-ФЗ от 09.02.2009."
 eval_only = true
 origin = "real_ru_gov_open_data"
-fetch_kind = "ru_opendata_xml_passport"
+fetch_kind = "portal_discovery"
 url = "https://obrnadzor.gov.ru/opendata/7701537808-FBDRL/"
 pin = "7701537808-FBDRL"
 commit = ""
@@ -408,7 +408,7 @@ schema_scope = [
   "ru.inn.10",
   "ru.ogrn",
 ]
-notes = "Parsed from current XML open-data passport; strictly UL-only, requires valid TLS or --ru-ca-bundle."
+notes = "Portal discovery or explicit --passport-url <meta.xml>; strictly UL-only, requires valid TLS or --ru-ca-bundle."
 
 [[sources]]
 id = "doclaynet"
@@ -462,7 +462,7 @@ provenance_tier = "tier_a"
 license = "Public Domain"
 eval_only = true
 origin = "real_raw_email_corpus"
-fetch_kind = "http_download"
+fetch_kind = "portal_discovery"
 url = "https://spamassassin.apache.org/old/publiccorpus/"
 pin = "publiccorpus-20030228"
 commit = ""
@@ -486,7 +486,7 @@ attribution_required = true
 attribution_text = "GeoNames (https://www.geonames.org/), licensed under CC-BY-4.0."
 eval_only = true
 origin = "real_geo_gazetteer"
-fetch_kind = "http_download"
+fetch_kind = "portal_discovery"
 url = "https://download.geonames.org/export/dump/"
 pin = "allCountries-latest"
 commit = ""
@@ -753,7 +753,7 @@ attribution_text = "Wikimedia Wikipedia contributors (CC-BY-SA-4.0)."
 eval_only = true
 restricted = true
 origin = "real_encyclopedia_text"
-fetch_kind = "http_download"
+fetch_kind = "portal_discovery"
 url = "https://dumps.wikimedia.org/"
 pin = "latest-pages-articles"
 commit = ""

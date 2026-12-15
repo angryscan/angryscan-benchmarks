@@ -67,6 +67,23 @@ _COPYLEFT_RE = re.compile(
     re.IGNORECASE,
 )
 _MPL_RE = re.compile(r"(?:^|[^a-z0-9])mpl(?:[^a-z0-9]|[- ]?\d|$)", re.IGNORECASE)
+_NON_PERMISSIVE_RE = re.compile(
+    r"(?:^|[^a-z0-9])(epl|cddl|cpl|busl)(?:[^a-z0-9]|[- ]?\d|$)"
+    r"|cc[- ]by[- ](?:nc|sa)"
+    r"|eclipse\s+public\s+license"
+    r"|common\s+development\s+and\s+distribution\s+license"
+    r"|common\s+public\s+license"
+    r"|business\s+source\s+license"
+    r"|proprietary",
+    re.IGNORECASE,
+)
+_PERMISSIVE_INSTALLED_RE = re.compile(
+    r"(?:^|[^a-z0-9])(mit|bsd|0bsd|apache|isc|psf|unlicense|cc0|zlib|hpnd)(?:[^a-z0-9]|$)"
+    r"|python\s+software\s+foundation"
+    r"|public\s+domain"
+    r"|historical\s+permission\s+notice",
+    re.IGNORECASE,
+)
 _SPEC_OP_RE = re.compile(r"^(===|==|~=|!=|>=|<=|>|<)\s*([^\s,;]+)$")
 
 
@@ -557,6 +574,12 @@ def audit_installed_distributions(
         license_texts = _extract_installed_license_texts(dist)
         combined = " | ".join(license_texts)
 
+        if not license_texts:
+            result.violations.append(
+                f"{source}: installed package has empty or unknown license metadata"
+            )
+            continue
+
         if pkg_norm == "odfpy":
             if "apache" not in combined.lower():
                 result.violations.append(
@@ -564,19 +587,36 @@ def audit_installed_distributions(
                 )
             continue
 
+        flagged = False
         if _COPYLEFT_RE.search(combined):
             result.violations.append(
                 f"{source}: installed package declares copyleft license ({combined!r})"
             )
+            flagged = True
 
-        if _MPL_RE.search(combined) or "mozilla public license" in combined.lower():
+        has_mpl = bool(_MPL_RE.search(combined) or "mozilla public license" in combined.lower())
+        if has_mpl:
             if pkg_norm not in MPL_ALLOWED_PACKAGES:
                 result.violations.append(
                     f"{source}: installed package uses MPL outside allowlist {sorted(MPL_ALLOWED_PACKAGES)} ({combined!r})"
                 )
+                flagged = True
             elif re.search(r"mpl[- ]?1\.|mozilla public license\s+1\.", combined, re.IGNORECASE):
                 result.violations.append(
                     f"{source}: only MPL-2.0 is allowed for {pkg_norm}, got ({combined!r})"
+                )
+                flagged = True
+
+        if _NON_PERMISSIVE_RE.search(combined):
+            result.violations.append(
+                f"{source}: installed package declares non-permissive/weak-copyleft license ({combined!r})"
+            )
+            flagged = True
+
+        if not flagged and not _PERMISSIVE_INSTALLED_RE.search(combined):
+            if not (has_mpl and pkg_norm in MPL_ALLOWED_PACKAGES):
+                result.violations.append(
+                    f"{source}: installed package license is not in permissive allowlist ({combined!r})"
                 )
 
     result.checked_installed_packages = sorted(installed_names)

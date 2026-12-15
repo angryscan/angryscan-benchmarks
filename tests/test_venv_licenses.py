@@ -321,6 +321,41 @@ class VenvLicensesTests(unittest.TestCase):
         self.assertTrue(any("verbose-gpl" in v for v in bad_res.violations))
         self.assertTrue(any("verbose-lgpl" in v for v in bad_res.violations))
 
+    def test_installed_distribution_audit_rejects_empty_and_non_permissive_licenses(self) -> None:
+        base_valid = [
+            _make_fake_dist("openpyxl", "3.1.5", "MIT"),
+            _make_fake_dist("python-docx", "1.1.2", "MIT"),
+            _make_fake_dist("reportlab", "4.3.1", "BSD-3-Clause"),
+            _make_fake_dist("odfpy", "1.4.1", "Apache-2.0"),
+            _make_fake_dist("pyarrow", "19.0.1", "Apache-2.0"),
+            _make_fake_dist("Pillow", "11.1.0", "MIT-CMU"),
+            _make_fake_dist("datasets", "3.3.2", "Apache-2.0"),
+            _make_fake_dist("huggingface_hub", "0.29.3", "Apache-2.0"),
+        ]
+        bad_cases = [
+            ("empty-license-pkg", ""),
+            ("unknown-license-pkg", "UNKNOWN"),
+            ("epl-pkg", "EPL-2.0"),
+            ("cddl-pkg", "CDDL-1.0"),
+            ("cpl-pkg", "CPL-1.0"),
+            ("cc-nc-pkg", "CC-BY-NC-4.0"),
+            ("cc-sa-pkg", "CC-BY-SA-4.0"),
+            ("busl-pkg", "BUSL-1.1"),
+            ("proprietary-pkg", "Proprietary"),
+            ("unrecognized-pkg", "Custom Source Available License"),
+        ]
+        for pkg_name, lic in bad_cases:
+            res = check_venv_licenses.AuditResult()
+            check_venv_licenses.audit_installed_distributions(
+                res,
+                base_valid + [_make_fake_dist(pkg_name, "1.0.0", lic)],
+            )
+            self.assertFalse(res.ok, msg=f"Expected {pkg_name} ({lic!r}) to be rejected")
+            self.assertTrue(
+                any(pkg_name in v for v in res.violations),
+                msg=f"Expected violation mentioning {pkg_name}, got: {res.violations}",
+            )
+
     def test_rejects_forbidden_extras_in_pyproject_and_lockfile(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

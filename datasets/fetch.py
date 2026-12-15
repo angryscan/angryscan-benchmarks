@@ -11,6 +11,7 @@ import json
 import os
 import re
 import ssl
+import subprocess
 import sys
 import tempfile
 import time
@@ -20,6 +21,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 try:
     from .adapters import (
@@ -37,16 +39,18 @@ DEFAULT_REGISTRY_PATH = REPO_ROOT / "datasets" / "registry.toml"
 DEFAULT_CACHE_DIR = REPO_ROOT / ".cache"
 
 VALID_TIERS: frozenset[str] = frozenset({"tier_a", "tier_b", "tier_c"})
-TRACKED_REPO_DIRS: frozenset[str] = frozenset(
+VALID_FETCH_KINDS: frozenset[str] = frozenset(
     {
-        "splits",
-        "negative_noise",
-        "documents",
-        "generators",
-        "tools",
-        "datasets",
-        "tests",
-        "baselines",
+        "http_download",
+        "github_tarball",
+        "github_tarball_bundle",
+        "hf_dataset",
+        "hf_file",
+        "ru_opendata_xml_passport",
+        "portal_discovery",
+        "manual_snapshot",
+        "manual_restricted",
+        "local_path",
     }
 )
 
@@ -105,6 +109,9 @@ REQUIRED_REJECTED_PATTERNS: frozenset[str] = frozenset(
 RU_OPENDATA_SOURCE_IDS: frozenset[str] = frozenset(
     {"fns_opendata_ul", "cbr_bik_ed807", "rosobrnadzor_fbdrl"}
 )
+RU_XML_PASSPORT_SOURCE_IDS: frozenset[str] = frozenset(
+    {"fns_opendata_ul", "rosobrnadzor_fbdrl"}
+)
 MANDATORY_EVAL_ONLY_TIER_A_IDS: frozenset[str] = frozenset(
     {
         "factrueval_2016",
@@ -128,6 +135,9 @@ PERMISSIVE_TARBALL_TOKENS: frozenset[str] = frozenset(
 )
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _ID_RE = re.compile(r"^[a-z0-9_]+$")
+_TARBALL_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_TARBALL_COMMIT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_HF_DATASETS_CACHE: tuple[str | None, dict[str, Any]] | None = None
 
 
 class RegistryValidationError(ValueError):
@@ -199,6 +209,45 @@ def validate_sec_user_agent(user_agent: str | None) -> str:
             "SEC EDGAR requires a non-empty User-Agent (pass --sec-user-agent or set SEC_EDGAR_USER_AGENT)."
         )
     return user_agent.strip()
+
+
+def _is_valid_https_url(url: Any) -> bool:
+    if not isinstance(url, str):
+        return False
+    cleaned = url.strip()
+    if not cleaned:
+        return False
+    parsed = urlparse(cleaned)
+    return parsed.scheme.lower() == "https" and bool(parsed.netloc)
+
+
+def _validate_https_url(url: Any, *, label: str = "Download URL") -> str:
+    """Enforce strictly https:// URLs with non-empty host (reject file://, http://, ftp://)."""
+    if not isinstance(url, str) or not url.strip():
+        raise SecurityPolicyError(f"{label} must be a non-empty https:// URL, got {url!r}")
+    cleaned = url.strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise SecurityPolicyError(
+            f"{label} must use https:// (refusing scheme {parsed.scheme or 'none'!r}): {cleaned!r}"
+        )
+    return cleaned
+
+
+def _is_safe_tarball_repo(repo: Any) -> bool:
+    return (
+        isinstance(repo, str)
+        and bool(_TARBALL_REPO_RE.match(repo))
+        and ".." not in repo
+    )
+
+
+def _is_safe_tarball_commit(commit: Any) -> bool:
+    return (
+        isinstance(commit, str)
+        and bool(_TARBALL_COMMIT_RE.match(commit))
+        and ".." not in commit
+    )
 
 
 def build_ru_ssl_context(ru_ca_bundle: Path | str | None = None) -> ssl.SSLContext:
@@ -335,6 +384,34 @@ def validate_registry_data(data: dict[str, Any]) -> RegistryValidationResult:
         if not has_locator:
             errors.append(f"Source {sid!r} must provide non-empty 'url' or 'hf_dataset'.")
 
+        if "fetch_kind" in src and src["fetch_kind"] not in VALID_FETCH_KINDS:
+            errors.append(f"Source {sid!r} has unsupported fetch_kind {src['fetch_kind']!r}.")
+
+        if prov_tier == "tier_c":
+            raw_url = src.get("url")
+            if isinstance(raw_url, str) and raw_url.strip():
+                parsed_url = urlparse(raw_url.strip())
+                if parsed_url.scheme.lower() != "local" or not parsed_url.netloc:
+                    errors.append(f"Tier C source {sid!r} URL must use local:// scheme, got {raw_url!r}.")
+        else:
+            raw_url = src.get("url")
+            if raw_url is not None and (not isinstance(raw_url, str) or (raw_url.strip() and not _is_valid_https_url(raw_url))):
+                errors.append(f"Source {sid!r} 'url' must use https:// scheme, got {raw_url!r}.")
+            raw_passport_url = src.get("passport_url")
+            if raw_passport_url is not None and (
+                not isinstance(raw_passport_url, str)
+                or (raw_passport_url.strip() and not _is_valid_https_url(raw_passport_url))
+            ):
+                errors.append(f"Source {sid!r} 'passport_url' must use https:// scheme, got {raw_passport_url!r}.")
+            sec_urls = src.get("secondary_urls")
+            if sec_urls is not None:
+                if not isinstance(sec_urls, list):
+                    errors.append(f"Source {sid!r} 'secondary_urls' must be a list.")
+                else:
+                    for su in sec_urls:
+                        if not _is_valid_https_url(su):
+                            errors.append(f"Source {sid!r} secondary_url must use https:// scheme, got {su!r}.")
+
         if not isinstance(src.get("schema_scope"), list):
             errors.append(f"Source {sid!r} must provide list 'schema_scope'.")
 
@@ -412,8 +489,15 @@ def validate_registry_data(data: dict[str, Any]) -> RegistryValidationResult:
                 errors.append(f"RF source {ru_id!r} must set tls_verify = true.")
             if ru.get("ru_ul_only") is not True:
                 errors.append(f"RF source {ru_id!r} must set ru_ul_only = true.")
-            if ru.get("xml_passport_required") is not True:
-                errors.append(f"RF source {ru_id!r} must set xml_passport_required = true.")
+            if ru_id in RU_XML_PASSPORT_SOURCE_IDS:
+                if ru.get("xml_passport_required") is not True:
+                    errors.append(f"RF source {ru_id!r} must set xml_passport_required = true.")
+            else:
+                if ru.get("xml_passport_required") is True or ru.get("fetch_kind") == "ru_opendata_xml_passport":
+                    errors.append(
+                        f"RF source {ru_id!r} uses ED807/XML_bic.asp rather than 8-FZ XML passport; "
+                        "do not require xml_passport_required=true or fetch_kind='ru_opendata_xml_passport'."
+                    )
 
     if "doclaynet" in by_id:
         dl = by_id["doclaynet"]
@@ -443,8 +527,15 @@ def validate_registry_data(data: dict[str, Any]) -> RegistryValidationResult:
                     continue
                 if tb.get("license") not in PERMISSIVE_TARBALL_TOKENS:
                     errors.append(f"oss_tarballs.tarballs[{tidx}] non-permissive license: {tb.get('license')!r}")
-                if not tb.get("commit") or not tb.get("url"):
-                    errors.append(f"oss_tarballs.tarballs[{tidx}] requires non-empty commit and url.")
+                if not _is_safe_tarball_repo(tb.get("repo")):
+                    errors.append(f"oss_tarballs.tarballs[{tidx}] has invalid or unsafe repo: {tb.get('repo')!r}")
+                if not _is_safe_tarball_commit(tb.get("commit")):
+                    errors.append(f"oss_tarballs.tarballs[{tidx}] has invalid or unsafe commit: {tb.get('commit')!r}")
+                if not _is_valid_https_url(tb.get("url")):
+                    errors.append(f"oss_tarballs.tarballs[{tidx}] url must use https:// scheme: {tb.get('url')!r}")
+                tb_sha = tb.get("sha256", "")
+                if isinstance(tb_sha, str) and tb_sha.strip() and not _SHA256_RE.match(tb_sha.strip()):
+                    errors.append(f"oss_tarballs.tarballs[{tidx}] invalid sha256: {tb_sha!r}")
 
     if "hivetrace_pii_bench" in by_id:
         ht = by_id["hivetrace_pii_bench"]
@@ -521,6 +612,7 @@ def load_hf_dataset_safe(
     **kwargs: Any,
 ) -> Any:
     """Lazy-import external HuggingFace `datasets` (avoiding local `datasets/` shadowing) with `trust_remote_code=False`."""
+    global _HF_DATASETS_CACHE
     enforce_no_trust_remote_code(trust_remote_code)
     if kwargs.get("trust_remote_code"):
         raise SecurityPolicyError("trust_remote_code=True in kwargs is strictly forbidden.")
@@ -545,18 +637,42 @@ def load_hf_dataset_safe(
         k: v for k, v in list(sys.modules.items()) if k == "datasets" or k.startswith("datasets.")
     }
     orig_sys_path = list(sys.path)
+    if not saved_modules:
+        # Local `datasets/` package is not loaded: keep HF `datasets` in sys.modules
+        # so lazy imports on the returned dataset and repeated calls do not re-register extensions.
+        try:
+            sys.path[:] = non_repo_paths
+            importlib.invalidate_caches()
+            hf_datasets = importlib.import_module("datasets")
+            if not hasattr(hf_datasets, "load_dataset"):
+                raise RuntimeError(
+                    "Optional package 'datasets' is required for HuggingFace downloads (install optional .venv)."
+                )
+            return hf_datasets.load_dataset(hf_dataset, **call_kwargs)
+        finally:
+            sys.path[:] = orig_sys_path
+
     try:
         for k in saved_modules:
             sys.modules.pop(k, None)
         sys.path[:] = non_repo_paths
         importlib.invalidate_caches()
-        hf_datasets = importlib.import_module("datasets")
-        if not hasattr(hf_datasets, "load_dataset"):
-            raise RuntimeError(
-                "Optional package 'datasets' is required for HuggingFace downloads (install optional .venv)."
-            )
+        if _HF_DATASETS_CACHE is not None and _HF_DATASETS_CACHE[0] == spec.origin:
+            sys.modules.update(_HF_DATASETS_CACHE[1])
+            hf_datasets = sys.modules["datasets"]
+        else:
+            hf_datasets = importlib.import_module("datasets")
+            if not hasattr(hf_datasets, "load_dataset"):
+                raise RuntimeError(
+                    "Optional package 'datasets' is required for HuggingFace downloads (install optional .venv)."
+                )
         return hf_datasets.load_dataset(hf_dataset, **call_kwargs)
     finally:
+        loaded_hf = {
+            k: v for k, v in list(sys.modules.items()) if k == "datasets" or k.startswith("datasets.")
+        }
+        if loaded_hf and hasattr(loaded_hf.get("datasets"), "load_dataset"):
+            _HF_DATASETS_CACHE = (spec.origin, loaded_hf)
         for k in list(sys.modules):
             if k == "datasets" or k.startswith("datasets."):
                 sys.modules.pop(k, None)
@@ -564,8 +680,94 @@ def load_hf_dataset_safe(
         sys.path[:] = orig_sys_path
 
 
+_HF_ISOLATED_SCRIPT = """
+import importlib
+import json
+import sys
+from pathlib import Path
+
+hf_name, rev, cache_dir, repo_root_str = sys.argv[1:5]
+repo_root = Path(repo_root_str).resolve()
+cleaned_path = []
+for entry in sys.path:
+    if not entry or entry == ".":
+        continue
+    try:
+        if Path(entry).resolve() == repo_root:
+            continue
+    except OSError:
+        pass
+    cleaned_path.append(entry)
+sys.path[:] = cleaned_path
+importlib.invalidate_caches()
+try:
+    import datasets as hf_datasets
+except ImportError:
+    sys.exit(42)
+if not hasattr(hf_datasets, "load_dataset"):
+    sys.exit(42)
+kwargs = {"trust_remote_code": False, "cache_dir": cache_dir}
+if rev:
+    kwargs["revision"] = rev
+ds = hf_datasets.load_dataset(hf_name, **kwargs)
+splits = list(ds.keys()) if hasattr(ds, "keys") else []
+print("__HF_RESULT__:" + json.dumps({"splits": splits}))
+""".strip()
+
+
+def _fetch_hf_dataset_isolated(
+    hf_dataset: str,
+    *,
+    revision: str | None,
+    cache_dir: Path,
+) -> list[str]:
+    """Fetch a HuggingFace dataset in an isolated Python child process without REPO_ROOT on sys.path."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env["PYTHONNOUSERSITE"] = "1"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            _HF_ISOLATED_SCRIPT,
+            hf_dataset,
+            revision or "",
+            str(cache_dir),
+            str(REPO_ROOT.resolve()),
+        ],
+        cwd=str(cache_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 42:
+        raise RuntimeError(
+            "Optional package 'datasets' is required for HuggingFace downloads (install optional .venv)."
+        )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+        raise RuntimeError(f"HuggingFace isolated download failed for {hf_dataset!r}: {detail}")
+    for line in reversed(proc.stdout.splitlines()):
+        if line.startswith("__HF_RESULT__:"):
+            payload = json.loads(line.split(":", 1)[1])
+            return list(payload.get("splits", []))
+    raise RuntimeError(f"HuggingFace isolated download for {hf_dataset!r} produced no result payload.")
+
+
 _DOWNLOAD_CHUNK_BYTES = 256 * 1024
 _MAX_PASSPORT_XML_BYTES = 16 * 1024 * 1024
+
+
+def _compute_file_sha256(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(_DOWNLOAD_CHUNK_BYTES)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest()
 
 
 def _download_with_urllib(
@@ -579,6 +781,7 @@ def _download_with_urllib(
     max_bytes: int | None = None,
     timeout: float = 60.0,
 ) -> str:
+    url = _validate_https_url(url)
     if rate_limiter is not None:
         rate_limiter.acquire()
     dest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -596,6 +799,11 @@ def _download_with_urllib(
         ) as tmp_fh:
             tmp_path = Path(tmp_fh.name)
             with urllib.request.urlopen(req, context=ssl_context, timeout=timeout) as resp:
+                geturl = getattr(resp, "geturl", None)
+                if callable(geturl):
+                    final_url = geturl()
+                    if isinstance(final_url, str) and final_url.strip():
+                        _validate_https_url(final_url, label="Redirected download URL")
                 while True:
                     chunk = resp.read(_DOWNLOAD_CHUNK_BYTES)
                     if not chunk:
@@ -635,11 +843,16 @@ def fetch_ru_opendata_with_tls(
     *,
     cache_dir: Path = DEFAULT_CACHE_DIR,
     ru_ca_bundle: Path | str | None = None,
+    passport_url: str | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Fetch an RF open-data source using verified TLS (never verify=False) and XML passport parsing."""
     ctx = build_ru_ssl_context(ru_ca_bundle)
     target_dir = resolve_cache_target(source, cache_dir)
+    effective_passport_url = _validate_https_url(
+        passport_url or source.get("passport_url") or source.get("url"),
+        label="RF open data passport URL",
+    )
     if dry_run:
         return {
             "status": "dry_run_ok",
@@ -648,13 +861,13 @@ def fetch_ru_opendata_with_tls(
             "eval_only": source["eval_only"],
             "cache_target": str(target_dir),
             "tls_verify": True,
-            "ru_ca_bundle": str(Path(ru_ca_bundle).resolve()) if ru_ca_bundle else None,
+            "ru_ca_bundle": str(Path(ru_ca_bundle).expanduser().resolve()) if ru_ca_bundle else None,
         }
 
     passport_path = target_dir / "passport.xml"
     try:
         _download_with_urllib(
-            source["url"],
+            effective_passport_url,
             passport_path,
             ssl_context=ctx,
             max_bytes=_MAX_PASSPORT_XML_BYTES,
@@ -672,6 +885,7 @@ def fetch_ru_opendata_with_tls(
         raise
 
     passport_info = parse_ru_opendata_passport(passport_path.read_bytes())
+    _validate_https_url(passport_info.data_url, label="RF open data payload URL")
     data_file = target_dir / "data_payload"
     expected_sha = str(source.get("sha256", "")).strip()
     try:
@@ -725,26 +939,44 @@ def prepare_local_corpus(local_corpus: Path | str) -> dict[str, Any]:
     }
 
 
-def fetch_source(
-    source_id: str,
+def _portal_discovery_result(
+    source: dict[str, Any],
+    target_dir: Path,
     *,
-    registry_path: Path = DEFAULT_REGISTRY_PATH,
+    instructions: str,
+    tls_verify: bool | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "status": "manual_or_discovery_required",
+        "source_id": source["id"],
+        "provenance_tier": source["provenance_tier"],
+        "eval_only": source["eval_only"],
+        "fetch_kind": source.get("fetch_kind", "portal_discovery"),
+        "portal_url": source["url"],
+        "pin": source["pin"],
+        "cache_target": str(target_dir),
+        "instructions": instructions,
+    }
+    if tls_verify is not None:
+        payload["tls_verify"] = tls_verify
+    return payload
+
+
+def _fetch_validated_source(
+    source: dict[str, Any],
+    *,
     cache_dir: Path = DEFAULT_CACHE_DIR,
     allow_restricted: bool = False,
     trust_remote_code: bool = False,
     ru_ca_bundle: Path | str | None = None,
+    ru_passport_url: str | None = None,
     local_corpus: Path | str | None = None,
     sec_user_agent: str | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Validate firewall policies and fetch (or dry-run validate) a single dataset source."""
+    """Execute firewall-enforced fetch (or dry-run validation) on an already-validated source table."""
+    source_id = source["id"]
     enforce_no_trust_remote_code(trust_remote_code)
-    data = load_registry(registry_path)
-    sources = index_sources(data)
-    if source_id not in sources:
-        raise KeyError(f"Unknown source id: {source_id!r}")
-    source = sources[source_id]
-
     enforce_no_trust_remote_code(bool(source.get("trust_remote_code", False)))
     check_tier_b_access(source, allow_restricted=allow_restricted)
 
@@ -754,13 +986,47 @@ def fetch_source(
         return prepare_local_corpus(local_corpus)
 
     target_dir = resolve_cache_target(source, cache_dir)
+    fetch_kind = source.get("fetch_kind", "http_download")
 
     if source_id in RU_OPENDATA_SOURCE_IDS:
-        return fetch_ru_opendata_with_tls(
+        if dry_run:
+            return fetch_ru_opendata_with_tls(
+                source,
+                cache_dir=cache_dir,
+                ru_ca_bundle=ru_ca_bundle,
+                passport_url=ru_passport_url,
+                dry_run=True,
+            )
+        if source_id in RU_XML_PASSPORT_SOURCE_IDS:
+            explicit_passport = (ru_passport_url or source.get("passport_url") or "").strip()
+            if fetch_kind == "ru_opendata_xml_passport" or explicit_passport:
+                return fetch_ru_opendata_with_tls(
+                    source,
+                    cache_dir=cache_dir,
+                    ru_ca_bundle=ru_ca_bundle,
+                    passport_url=explicit_passport or source["url"],
+                    dry_run=False,
+                )
+            build_ru_ssl_context(ru_ca_bundle)
+            return _portal_discovery_result(
+                source,
+                target_dir,
+                tls_verify=True,
+                instructions=(
+                    f"Discover the current 8-FZ XML passport (meta.xml) at {source['url']} "
+                    f"and re-run with --passport-url <https://.../meta.xml>, or place the verified UL-only payload in {target_dir}."
+                ),
+            )
+        # cbr_bik_ed807 uses ED807 / XML_bic.asp rather than 8-FZ meta.xml
+        build_ru_ssl_context(ru_ca_bundle)
+        return _portal_discovery_result(
             source,
-            cache_dir=cache_dir,
-            ru_ca_bundle=ru_ca_bundle,
-            dry_run=dry_run,
+            target_dir,
+            tls_verify=True,
+            instructions=(
+                f"CBR ED807 / XML_bic.asp is published via {source['url']} (not 8-FZ meta.xml); "
+                f"download the verified ED807 archive over TLS into {target_dir}."
+            ),
         )
 
     headers: dict[str, str] = {}
@@ -783,7 +1049,6 @@ def fetch_source(
             "sec_rate_limit_rps": limiter.max_rps if limiter else None,
         }
 
-    fetch_kind = source.get("fetch_kind", "http_download")
     if fetch_kind == "manual_restricted":
         return {
             "status": "manual_restricted_required",
@@ -794,10 +1059,19 @@ def fetch_source(
             "instructions": f"Place DPA-authorized archive into {target_dir} manually.",
         }
 
+    if fetch_kind in {"portal_discovery", "manual_snapshot"}:
+        return _portal_discovery_result(
+            source,
+            target_dir,
+            instructions=(
+                f"Portal URL {source['url']} requires snapshot discovery or manual download "
+                f"(pin={source['pin']}); place the downloaded artifact into {target_dir}."
+            ),
+        )
+
     if fetch_kind == "hf_dataset":
-        ds = load_hf_dataset_safe(
+        splits = _fetch_hf_dataset_isolated(
             source["hf_dataset"],
-            trust_remote_code=False,
             revision=source.get("commit") or None,
             cache_dir=target_dir,
         )
@@ -807,7 +1081,7 @@ def fetch_source(
             "provenance_tier": source["provenance_tier"],
             "eval_only": source["eval_only"],
             "cache_target": str(target_dir),
-            "splits": list(ds.keys()) if hasattr(ds, "keys") else [],
+            "splits": splits,
         }
 
     if fetch_kind == "hf_file":
@@ -824,6 +1098,13 @@ def fetch_source(
             revision=source.get("commit") or None,
             cache_dir=str(target_dir),
         )
+        local_path = Path(local_file)
+        actual_sha = _compute_file_sha256(local_path)
+        expected_sha = str(source.get("sha256", "")).strip()
+        if expected_sha and actual_sha.lower() != expected_sha.lower():
+            raise SecurityPolicyError(
+                f"SHA-256 mismatch for {source_id!r} ({local_path.name}): expected {expected_sha}, got {actual_sha}"
+            )
         return {
             "status": "fetched",
             "source_id": source_id,
@@ -831,14 +1112,22 @@ def fetch_source(
             "eval_only": source["eval_only"],
             "cache_target": str(target_dir),
             "file": str(local_file),
+            "sha256": actual_sha,
         }
 
     if fetch_kind == "github_tarball_bundle":
         fetched_tarballs = []
         ctx = ssl.create_default_context()
+        resolved_target = target_dir.resolve()
         for tb in source.get("tarballs", []):
-            repo_slug = tb["repo"].replace("/", "__")
-            dest = target_dir / f"{repo_slug}-{tb['commit']}.tar.gz"
+            repo = tb.get("repo")
+            commit = tb.get("commit")
+            if not _is_safe_tarball_repo(repo) or not _is_safe_tarball_commit(commit):
+                raise SecurityPolicyError(f"Unsafe tarball repo/commit metadata: repo={repo!r}, commit={commit!r}")
+            repo_slug = repo.replace("/", "__")
+            dest = (target_dir / f"{repo_slug}-{commit}.tar.gz").resolve()
+            if not dest.is_relative_to(resolved_target):
+                raise SecurityPolicyError(f"Tarball destination escapes cache target: {dest}")
             expected_sha = str(tb.get("sha256", "")).strip()
             digest = _download_with_urllib(
                 tb["url"],
@@ -847,7 +1136,7 @@ def fetch_source(
                 ssl_context=ctx,
                 expected_sha256=expected_sha,
             )
-            fetched_tarballs.append({"repo": tb["repo"], "sha256": digest, "path": str(dest)})
+            fetched_tarballs.append({"repo": repo, "sha256": digest, "path": str(dest)})
         return {
             "status": "fetched",
             "source_id": source_id,
@@ -856,6 +1145,9 @@ def fetch_source(
             "cache_target": str(target_dir),
             "tarballs": fetched_tarballs,
         }
+
+    if fetch_kind not in {"github_tarball", "http_download"}:
+        raise ValueError(f"Unsupported fetch_kind {fetch_kind!r} for source {source_id!r}.")
 
     url = source["url"]
     if fetch_kind == "github_tarball" and "github.com" in url and not url.endswith(".tar.gz"):
@@ -898,6 +1190,44 @@ def fetch_source(
     if len(downloaded_files) > 1:
         res_payload["files"] = downloaded_files
     return res_payload
+
+
+def fetch_source(
+    source_id: str,
+    *,
+    registry_path: Path = DEFAULT_REGISTRY_PATH,
+    cache_dir: Path = DEFAULT_CACHE_DIR,
+    allow_restricted: bool = False,
+    trust_remote_code: bool = False,
+    ru_ca_bundle: Path | str | None = None,
+    ru_passport_url: str | None = None,
+    local_corpus: Path | str | None = None,
+    sec_user_agent: str | None = None,
+    dry_run: bool = False,
+    _validated_source: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Validate firewall policies and fetch (or dry-run validate) a single dataset source."""
+    enforce_no_trust_remote_code(trust_remote_code)
+    if _validated_source is None:
+        data = load_registry(registry_path)
+        sources = index_sources(data)
+        if source_id not in sources:
+            raise KeyError(f"Unknown source id: {source_id!r}")
+        source = sources[source_id]
+    else:
+        source = _validated_source
+
+    return _fetch_validated_source(
+        source,
+        cache_dir=cache_dir,
+        allow_restricted=allow_restricted,
+        trust_remote_code=trust_remote_code,
+        ru_ca_bundle=ru_ca_bundle,
+        ru_passport_url=ru_passport_url,
+        local_corpus=local_corpus,
+        sec_user_agent=sec_user_agent,
+        dry_run=dry_run,
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -948,6 +1278,12 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Path to Russian Trusted Root CA PEM bundle for RF open-data TLS verification.",
+    )
+    parser.add_argument(
+        "--passport-url",
+        type=str,
+        default=None,
+        help="Explicit https:// URL to 8-FZ XML passport (meta.xml) for RF open-data sources.",
     )
     parser.add_argument(
         "--local-corpus",
@@ -1092,6 +1428,8 @@ def main(argv: list[str] | None = None) -> int:
                 resolve_cache_target(src, args.cache_dir)
                 if sid in RU_OPENDATA_SOURCE_IDS:
                     build_ru_ssl_context(args.ru_ca_bundle)
+                    if args.passport_url is not None:
+                        _validate_https_url(args.passport_url, label="--passport-url")
                 elif sid == "sec_edgar":
                     validate_sec_user_agent(args.sec_user_agent or os.environ.get("SEC_EDGAR_USER_AGENT"))
         except (
@@ -1117,9 +1455,11 @@ def main(argv: list[str] | None = None) -> int:
                 allow_restricted=args.allow_restricted,
                 trust_remote_code=args.trust_remote_code,
                 ru_ca_bundle=args.ru_ca_bundle,
+                ru_passport_url=args.passport_url,
                 local_corpus=args.local_corpus,
                 sec_user_agent=args.sec_user_agent,
                 dry_run=args.dry_run,
+                _validated_source=sources_map[sid],
             )
             results.append(res_obj)
         except (

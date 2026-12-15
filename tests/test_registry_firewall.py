@@ -7,10 +7,12 @@ import copy
 import hashlib
 import io
 import json
+import os
 import ssl
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -65,6 +67,27 @@ class RegistryValidationTests(unittest.TestCase):
         self.assertIn("PERSON", by_id["nerel"]["schema_scope"])
         self.assertIn("ORGANIZATION", by_id["nerel"]["schema_scope"])
 
+        # F3: aligned fetch_kind for portal HTML pages vs direct artifact/API URLs and RF sources
+        for portal_id in (
+            "ffiec_nic",
+            "cms_nppes",
+            "fdic",
+            "irs_eo_bmf",
+            "ofac_sdn",
+            "fns_opendata_ul",
+            "cbr_bik_ed807",
+            "rosobrnadzor_fbdrl",
+            "spamassassin",
+            "geonames",
+            "wikipedia",
+        ):
+            self.assertEqual(by_id[portal_id]["fetch_kind"], "portal_discovery")
+        self.assertEqual(by_id["gleif"]["fetch_kind"], "http_download")
+        self.assertEqual(by_id["sec_edgar"]["fetch_kind"], "http_download")
+        self.assertFalse(by_id["cbr_bik_ed807"]["xml_passport_required"])
+        self.assertTrue(by_id["fns_opendata_ul"]["xml_passport_required"])
+        self.assertTrue(by_id["rosobrnadzor_fbdrl"]["xml_passport_required"])
+
     def test_rejects_trust_remote_code_true_in_registry(self) -> None:
         data = copy.deepcopy(fetch.load_registry(REAL_REGISTRY))
         data["sources"][0]["trust_remote_code"] = True
@@ -110,6 +133,43 @@ class RegistryValidationTests(unittest.TestCase):
                 any("rejected_sources" in err for err in res.errors),
                 msg=f"Expected rejected_sources error for {bad_id}, got: {res.errors}",
             )
+
+    def test_rejects_non_https_urls_and_unsafe_tarball_metadata(self) -> None:
+        base_data = fetch.load_registry(REAL_REGISTRY)
+
+        for bad_url in ("file:///etc/passwd", "http://example.org/data.zip", "ftp://example.org/data.zip"):
+            data = copy.deepcopy(base_data)
+            for src in data["sources"]:
+                if src["id"] == "gleif":
+                    src["url"] = bad_url
+                    break
+            res = fetch.validate_registry_data(data)
+            self.assertFalse(res.ok, msg=f"Should reject URL {bad_url}")
+            self.assertTrue(any("https://" in err for err in res.errors), msg=f"Errors: {res.errors}")
+
+        # Tier C rejects file:// or http:// (must be local://)
+        data_c = copy.deepcopy(base_data)
+        for src in data_c["sources"]:
+            if src["id"] == "local_corpus":
+                src["url"] = "file:///tmp/local"
+                break
+        res_c = fetch.validate_registry_data(data_c)
+        self.assertFalse(res_c.ok)
+        self.assertTrue(any("local://" in err for err in res_c.errors))
+
+        # Unsafe oss_tarballs repo / commit / url
+        data_tb = copy.deepcopy(base_data)
+        for src in data_tb["sources"]:
+            if src["id"] == "oss_tarballs":
+                src["tarballs"][0]["commit"] = "../../evil"
+                src["tarballs"][1]["repo"] = "../bad"
+                src["tarballs"][2]["url"] = "http://github.com/pallets/flask/archive/3.1.0.tar.gz"
+                break
+        res_tb = fetch.validate_registry_data(data_tb)
+        self.assertFalse(res_tb.ok)
+        self.assertTrue(any("commit" in err for err in res_tb.errors))
+        self.assertTrue(any("repo" in err for err in res_tb.errors))
+        self.assertTrue(any("https://" in err for err in res_tb.errors))
 
 
 class FirewallAndCliTests(unittest.TestCase):
@@ -246,22 +306,73 @@ class FirewallAndCliTests(unittest.TestCase):
             fake_site = Path(tmp) / "site_packages"
             fake_pkg = fake_site / "datasets"
             fake_pkg.mkdir(parents=True)
+            (fake_pkg / "lazy_sub.py").write_text("LAZY_VALUE = 'lazy_ok'\n", encoding="utf-8")
             (fake_pkg / "__init__.py").write_text(
+                "IMPORT_COUNT = 0\n"
+                "IMPORT_COUNT += 1\n"
                 "CALLS = []\n"
+                "class _FakeDataset(dict):\n"
+                "    def check_lazy(self):\n"
+                "        import datasets.lazy_sub\n"
+                "        return datasets.lazy_sub.LAZY_VALUE\n"
                 "def load_dataset(name, **kwargs):\n"
                 "    CALLS.append((name, kwargs))\n"
-                "    return {'train': [{'id': '1'}]}\n",
+                "    return _FakeDataset({'train': [{'id': '1'}]})\n",
                 encoding="utf-8",
             )
             orig_local_datasets = sys.modules["datasets"]
             with mock.patch.object(sys, "path", [str(REPO_ROOT), *sys.path, str(fake_site)]):
-                res = fetch.load_hf_dataset_safe(
+                res1 = fetch.load_hf_dataset_safe(
                     "hivetrace/pii-bench",
                     trust_remote_code=False,
                     revision="main",
                     cache_dir=Path(tmp) / "hf_cache",
                 )
-            self.assertEqual(res, {"train": [{"id": "1"}]})
+                res2 = fetch.load_hf_dataset_safe(
+                    "PiotrSty/code-search-net-mit",
+                    trust_remote_code=False,
+                    revision="main",
+                    cache_dir=Path(tmp) / "hf_cache",
+                )
+            self.assertEqual(res1, {"train": [{"id": "1"}]})
+            self.assertEqual(res2, {"train": [{"id": "1"}]})
+            self.assertIs(sys.modules["datasets"], orig_local_datasets)
+            # Second call reused cached HF module rather than re-importing it
+            self.assertIsNotNone(fetch._HF_DATASETS_CACHE)
+            cached_hf = fetch._HF_DATASETS_CACHE[1]["datasets"]
+            self.assertEqual(cached_hf.IMPORT_COUNT, 1)
+            self.assertEqual(len(cached_hf.CALLS), 2)
+
+            # When saved_modules is empty (standalone CLI script), HF datasets stays in sys.modules
+            # so lazy imports on returned dataset and repeated calls both succeed cleanly.
+            probe_code = (
+                "import sys\n"
+                f"sys.path.insert(0, {str(REPO_ROOT / 'datasets')!r})\n"
+                f"sys.path.append({str(fake_site)!r})\n"
+                "import fetch\n"
+                "ds1 = fetch.load_hf_dataset_safe('ds_a', trust_remote_code=False)\n"
+                "assert ds1.check_lazy() == 'lazy_ok'\n"
+                "ds2 = fetch.load_hf_dataset_safe('ds_b', trust_remote_code=False)\n"
+                "import datasets as hf_ds\n"
+                "assert hf_ds.IMPORT_COUNT == 1\n"
+                "assert len(hf_ds.CALLS) == 2\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", probe_code],
+                cwd=str(tmp),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"stderr: {proc.stderr}")
+
+            # fetch_source with fetch_kind='hf_dataset' runs in isolated subprocess without polluting parent sys.modules
+            env = os.environ.copy()
+            env["PYTHONPATH"] = f"{REPO_ROOT}:{fake_site}"
+            with mock.patch.dict("os.environ", env, clear=True):
+                res_iso = fetch.fetch_source("hivetrace_pii_bench", cache_dir=Path(tmp) / "cache_iso")
+            self.assertEqual(res_iso["status"], "fetched")
+            self.assertEqual(res_iso["splits"], ["train"])
             self.assertIs(sys.modules["datasets"], orig_local_datasets)
 
     def test_streaming_download_and_pin_handling(self) -> None:
@@ -309,6 +420,12 @@ class FirewallAndCliTests(unittest.TestCase):
                     )
             self.assertFalse(dest_bad.exists())
 
+            # Non-HTTPS URL schemes (file://, http://, ftp://) are strictly blocked
+            for bad_scheme_url in ("file:///etc/passwd", "http://example.org/data.bin", "ftp://example.org/data.bin"):
+                with mock.patch("urllib.request.urlopen", side_effect=AssertionError("must not call urlopen")):
+                    with self.assertRaises(fetch.SecurityPolicyError):
+                        fetch._download_with_urllib(bad_scheme_url, tmp_path / "blocked.bin")
+
             # Verify github_tarball uses /archive/{ref}.tar.gz (supports SHA/tag), and sec_edgar fetches secondary_urls
             seen_urls: list[str] = []
 
@@ -329,6 +446,59 @@ class FirewallAndCliTests(unittest.TestCase):
             self.assertTrue(any("submissions.zip" in u for u in seen_urls))
             self.assertTrue(any("companyfacts.zip" in u for u in seen_urls))
             self.assertEqual(len(sec_res["files"]), 2)
+
+            # hf_file checks sha256 when configured
+            hf_blob = tmp_path / "DocLayNet_extra.zip"
+            hf_blob.write_bytes(b"doclaynet-payload")
+            good_sha = hashlib.sha256(b"doclaynet-payload").hexdigest()
+            fake_hf_hub = types.SimpleNamespace(hf_hub_download=lambda **kw: str(hf_blob))
+            sources = fetch.index_sources(fetch.load_registry(REAL_REGISTRY))
+            dl_source_ok = copy.deepcopy(sources["doclaynet"])
+            dl_source_ok["sha256"] = good_sha
+            dl_source_bad = copy.deepcopy(sources["doclaynet"])
+            dl_source_bad["sha256"] = "0" * 64
+            with mock.patch.dict(sys.modules, {"huggingface_hub": fake_hf_hub}):
+                ok_hf = fetch._fetch_validated_source(dl_source_ok, cache_dir=tmp_path / "c_hf")
+                self.assertEqual(ok_hf["sha256"], good_sha)
+                with self.assertRaises(fetch.SecurityPolicyError):
+                    fetch._fetch_validated_source(dl_source_bad, cache_dir=tmp_path / "c_hf")
+
+            # github_tarball_bundle blocks path traversal in commit/repo
+            bad_bundle = copy.deepcopy(sources["oss_tarballs"])
+            bad_bundle["tarballs"][0]["commit"] = "../../escape"
+            with self.assertRaises(fetch.SecurityPolicyError):
+                fetch._fetch_validated_source(bad_bundle, cache_dir=tmp_path / "c_tb")
+
+    def test_portal_discovery_returns_managed_status_without_writing_html(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "cache"
+            with mock.patch("urllib.request.urlopen", side_effect=AssertionError("portal_discovery must not fetch HTML as payload")):
+                for sid in ("ffiec_nic", "cms_nppes", "fns_opendata_ul", "cbr_bik_ed807", "rosobrnadzor_fbdrl"):
+                    res = fetch.fetch_source(sid, cache_dir=cache_dir)
+                    self.assertEqual(res["status"], "manual_or_discovery_required", msg=f"Unexpected status for {sid}: {res}")
+                    self.assertIn("portal_url", res)
+                    self.assertFalse((cache_dir / "tier_a" / sid / f"{sid}.payload").exists())
+
+    def test_cleanup_and_single_registry_load_in_main(self) -> None:
+        self.assertFalse(hasattr(fetch, "TRACKED_REPO_DIRS"))
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "cache"
+            with mock.patch.object(fetch, "load_registry", wraps=fetch.load_registry) as spy_load:
+                out_buf = io.StringIO()
+                with mock.patch.object(sys, "stdout", out_buf):
+                    rc = fetch.main(
+                        [
+                            "--source",
+                            "tab",
+                            "--source",
+                            "nerel",
+                            "--cache-dir",
+                            str(cache_dir),
+                            "--dry-run",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                self.assertEqual(spy_load.call_count, 1)
 
     def test_cli_preflight_and_runtime_error_handling(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -502,6 +672,22 @@ class OffsetAndAdapterTests(unittest.TestCase):
         for sp in rec["spans"]:
             self.assertEqual(raw[sp["start"]:sp["end"]].decode("utf-8"), sp["value"])
 
+        # Explicit None in flat entity_mentions must fall back to "UNKNOWN", never "None"
+        flat_none_doc = {
+            "doc_id": "echr_none",
+            "text": "Alice",
+            "entity_mentions": [
+                {
+                    "start_offset": 0,
+                    "end_offset": 5,
+                    "entity_type": None,
+                    "identifier_type": None,
+                }
+            ],
+        }
+        rec_none = adapters.normalize_tab_document(flat_none_doc)
+        self.assertEqual(rec_none["spans"][0]["label"], "UNKNOWN")
+
     def test_nerel_factrueval_and_hivetrace_adapters(self) -> None:
         text = "Привет 😀 Иван Петров работает в Яндекс."
         raw = text.encode("utf-8")
@@ -532,6 +718,14 @@ class OffsetAndAdapterTests(unittest.TestCase):
         fr_rec = adapters.normalize_factrueval_document(doc_id="fr_1", text=text, spans_data=spans_txt, split="holdout")
         self.assertTrue(fr_rec["eval_only"])
         self.assertEqual(raw[fr_rec["spans"][0]["start"]:fr_rec["spans"][0]["end"]].decode("utf-8"), "Иван Петров")
+
+        # 3-column .task1 format with lowercase labels
+        task1_txt = f"per {s_per} {len('Иван Петров')}\nlocorg {s_org} {len('Яндекс')}\n"
+        fr_task1 = adapters.normalize_factrueval_document(doc_id="fr_t1", text=text, spans_data=task1_txt, split="holdout")
+        self.assertEqual(len(fr_task1["spans"]), 2)
+        self.assertEqual(fr_task1["spans"][0]["detector_key"], "ru.full_name")
+        self.assertEqual(fr_task1["spans"][1]["detector_key"], "ru.legal_entity_name")
+        self.assertEqual(fr_task1["spans"][1]["value"], "Яндекс")
 
         ht_rec = adapters.normalize_hivetrace_record(
             {
@@ -641,6 +835,20 @@ class OffsetAndAdapterTests(unittest.TestCase):
         self.assertTrue(adapters.check_artifact_valid("finance.iban", valid_iban))
         self.assertFalse(adapters.check_artifact_valid("finance.iban", broken_iban))
 
+        # Non-ASCII digits (e.g. superscript '²') must return False cleanly instead of raising ValueError
+        self.assertFalse(adapters.check_artifact_valid("card.pan", "424242424242424²"))
+        self.assertFalse(adapters.check_artifact_valid("ru.inn.10", "770708389²"))
+        self.assertFalse(adapters.check_artifact_valid("ru.snils", "1122334459²"))
+        self.assertFalse(adapters.check_artifact_valid("ru.ogrn", "102770013219²"))
+        self.assertFalse(adapters.check_artifact_valid("us.rtn", "02100002²"))
+        self.assertFalse(adapters.check_artifact_valid("us.npi", "123456789²"))
+        self.assertFalse(adapters.check_artifact_valid("finance.iban", "DE8²370400440532013000"))
+
+        # JWT must reject obfuscated/non-base64url signatures
+        self.assertFalse(adapters.check_artifact_valid("secret.jwt", _make_jwt({"alg": "HS256"}, {"sub": "1"}, "****")))
+        self.assertFalse(adapters.check_artifact_valid("secret.jwt", _make_jwt({"alg": "HS256"}, {"sub": "1"}, "<REDACTED>")))
+        self.assertFalse(adapters.check_artifact_valid("secret.jwt", _make_jwt({"alg": "HS256"}, {"sub": "1"}, "redacted")))
+
     def test_ru_ul_only_filter_drops_ip_fl_and_12digit_inn(self) -> None:
         records = [
             {"inn": "7707083893", "ogrn": "1027700132195", "entity_type": "ЮЛ", "name": "ПАО СБЕРБАНК"},
@@ -650,6 +858,8 @@ class OffsetAndAdapterTests(unittest.TestCase):
             {"inn": "7707083893", "entity_type": "ФЛ", "name": "Физлицо"},
             {"inn": "7707083893", "name": "Индивидуальный предприниматель Петров П.П."},
             {"ogrn": "304770000000001", "name": "ОГРНИП в поле ogrn"},
+            {"inn": "770708389²", "name": "Не-ASCII ИНН"},
+            {"ogrn": "102770013219²", "name": "Не-ASCII ОГРН"},
         ]
         filtered = adapters.filter_ru_ul_records(records)
         self.assertEqual(len(filtered), 2)
@@ -718,9 +928,50 @@ class OffsetAndAdapterTests(unittest.TestCase):
 
             # Verify SSLCertVerificationError yields managed skip (never verify=False retry)
             with mock.patch("urllib.request.urlopen", side_effect=ssl.SSLCertVerificationError("missing RU CA")):
-                skip_res = fetch.fetch_source("fns_opendata_ul", cache_dir=tmp_path / "cache")
+                skip_res = fetch.fetch_source(
+                    "fns_opendata_ul",
+                    cache_dir=tmp_path / "cache",
+                    ru_passport_url="https://www.nalog.gov.ru/opendata/passport.xml",
+                )
             self.assertEqual(skip_res["status"], "skipped_missing_ru_ca")
             self.assertEqual(skip_res["source_id"], "fns_opendata_ul")
+
+            # Verify dry_run expands '~' in ru_ca_bundle
+            with mock.patch("pathlib.Path.exists", return_value=True), mock.patch("pathlib.Path.is_file", return_value=True):
+                with mock.patch("ssl.create_default_context", return_value=fake_ctx):
+                    dry_tilde = fetch.fetch_ru_opendata_with_tls(
+                        {
+                            "id": "fns_opendata_ul",
+                            "provenance_tier": "tier_a",
+                            "eval_only": True,
+                            "url": "https://www.nalog.gov.ru/opendata/passport.xml",
+                        },
+                        cache_dir=tmp_path / "cache_tilde",
+                        ru_ca_bundle="~/ru_ca_test.pem",
+                        dry_run=True,
+                    )
+            self.assertFalse(dry_tilde["ru_ca_bundle"].startswith("~"))
+
+            # Verify DD.MM.YYYY date sorting in parse_ru_opendata_passport ("25.01.2025" < "10.02.2025")
+            ru_date_xml = """<?xml version="1.0" encoding="UTF-8"?>
+            <meta>
+              <identifier>7707329152-TEST</identifier>
+              <data>
+                <dataversion>
+                  <source>https://www.nalog.gov.ru/opendata/old.csv</source>
+                  <created>25.01.2025</created>
+                </dataversion>
+                <dataversion>
+                  <source>https://www.nalog.gov.ru/opendata/new.csv</source>
+                  <created>10.02.2025</created>
+                </dataversion>
+              </data>
+            </meta>
+            """
+            self.assertEqual(
+                adapters.parse_ru_opendata_passport(ru_date_xml).data_url,
+                "https://www.nalog.gov.ru/opendata/new.csv",
+            )
 
             # Verify fetch_ru_opendata_with_tls checks expected sha256 on data payload
             class _Resp(io.BytesIO):
@@ -744,6 +995,19 @@ class OffsetAndAdapterTests(unittest.TestCase):
                 with self.assertRaises(fetch.SecurityPolicyError):
                     fetch.fetch_ru_opendata_with_tls(ru_source, cache_dir=tmp_path / "cache_sha")
             self.assertFalse((tmp_path / "cache_sha" / "tier_a" / "fns_opendata_ul" / "data_payload").exists())
+
+            # Verify http:// downgrade rejection on both passport URL and XML passport data_url
+            http_source = dict(ru_source, url="http://www.nalog.gov.ru/opendata/passport.xml")
+            with self.assertRaises(fetch.SecurityPolicyError):
+                fetch.fetch_ru_opendata_with_tls(http_source, cache_dir=tmp_path / "cache_http1")
+
+            downgrade_xml = xml_sample.replace(
+                "https://obrnadzor.gov.ru/opendata/7701537808-FBDRL/data-20250210.csv",
+                "http://obrnadzor.gov.ru/opendata/7701537808-FBDRL/data-20250210.csv",
+            ).encode("utf-8")
+            with mock.patch("urllib.request.urlopen", return_value=_Resp(downgrade_xml)):
+                with self.assertRaises(fetch.SecurityPolicyError):
+                    fetch.fetch_ru_opendata_with_tls(ru_source, cache_dir=tmp_path / "cache_http2")
 
 
 if __name__ == "__main__":

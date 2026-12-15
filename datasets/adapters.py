@@ -47,13 +47,13 @@ _NEREL_LABEL_TO_DETECTOR: dict[str, str] = {
 }
 
 _FACTRUEVAL_LABEL_TO_DETECTOR: dict[str, str] = {
-    "Person": "ru.full_name",
-    "PER": "ru.full_name",
-    "Org": "ru.legal_entity_name",
-    "ORG": "ru.legal_entity_name",
-    "LocOrg": "ru.legal_entity_name",
-    "Location": "ru.address",
-    "LOC": "ru.address",
+    "person": "ru.full_name",
+    "per": "ru.full_name",
+    "org": "ru.legal_entity_name",
+    "organization": "ru.legal_entity_name",
+    "locorg": "ru.legal_entity_name",
+    "location": "ru.address",
+    "loc": "ru.address",
 }
 
 _RU_INDIVIDUAL_MARKERS: frozenset[str] = frozenset(
@@ -82,6 +82,10 @@ _BRAT_ENTITY_RE = re.compile(r"^(T\d+)\t([^\s]+)\s+([^\t]+)\t(.*)$")
 
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_ascii_digits(value: str) -> bool:
+    return value.isascii() and value.isdigit()
 
 
 def char_span_to_utf8_bytes(text: str, char_start: int, char_end: int) -> tuple[int, int]:
@@ -264,8 +268,8 @@ def normalize_tab_document(
     for mention in _extract_tab_mentions(doc):
         if not isinstance(mention, dict):
             continue
-        id_type = str(mention.get("identifier_type", "")).strip().upper()
-        entity_type = str(mention.get("entity_type", "")).strip()
+        id_type = str(mention.get("identifier_type") or "").strip().upper()
+        entity_type = str(mention.get("entity_type") or "").strip()
         if id_type == "NO_MASK" or entity_type.upper() == "NO_MASK":
             continue
         c_start, c_end = _get_tab_offsets(mention)
@@ -385,20 +389,26 @@ def normalize_nerel_document(
 
 
 def parse_factrueval_spans(spans_text: str) -> list[dict[str, Any]]:
-    """Parse native FactRuEval-2016 `.spans` lines (`<id> <type> <char_start> <char_len> ...`)."""
+    """Parse FactRuEval-2016 `.spans` (`<id> <type> <char_start> <char_len> ...`) or `.task1` (`<type> <char_start> <char_len>`)."""
     parsed: list[dict[str, Any]] = []
-    for raw_line in spans_text.splitlines():
+    for idx, raw_line in enumerate(spans_text.splitlines(), start=1):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
         head = line.split("#", 1)[0].strip()
         parts = head.split()
-        if len(parts) < 4:
+        if len(parts) == 3:
+            span_id = f"task1_{idx}"
+            label = parts[0]
+            char_start = int(parts[1])
+            char_len = int(parts[2])
+        elif len(parts) >= 4:
+            span_id = parts[0]
+            label = parts[1]
+            char_start = int(parts[2])
+            char_len = int(parts[3])
+        else:
             continue
-        span_id = parts[0]
-        label = parts[1]
-        char_start = int(parts[2])
-        char_len = int(parts[3])
         if char_len <= 0:
             continue
         parsed.append(
@@ -437,7 +447,7 @@ def normalize_factrueval_document(
                 "start": b_start,
                 "end": b_end,
                 "label": label,
-                "detector_key": _FACTRUEVAL_LABEL_TO_DETECTOR.get(label),
+                "detector_key": _FACTRUEVAL_LABEL_TO_DETECTOR.get(label.strip().lower()),
                 "value": text[c_start:c_end],
                 "artifact_valid": True,
             }
@@ -481,7 +491,7 @@ def is_permissive_repo_license(license_name: str | None) -> bool:
 
 
 def _is_luhn_valid(digits: str) -> bool:
-    if not digits.isdigit() or not (13 <= len(digits) <= 19):
+    if not _is_ascii_digits(digits) or not (13 <= len(digits) <= 19):
         return False
     total = 0
     for idx, ch in enumerate(reversed(digits)):
@@ -498,7 +508,7 @@ def _is_mod97_valid(alnum: str, *, rearrange: bool = True) -> bool:
     seq = (alnum[4:] + alnum[:4]) if rearrange else alnum
     expanded = []
     for ch in seq.upper():
-        if ch.isdigit():
+        if _is_ascii_digits(ch):
             expanded.append(ch)
         elif "A" <= ch <= "Z":
             expanded.append(str(ord(ch) - ord("A") + 10))
@@ -511,7 +521,7 @@ def _is_mod97_valid(alnum: str, *, rearrange: bool = True) -> bool:
 
 
 def _is_inn_valid(digits: str) -> bool:
-    if not digits.isdigit():
+    if not _is_ascii_digits(digits):
         return False
     if len(digits) == 10:
         weights = (2, 4, 10, 3, 5, 9, 4, 6, 8)
@@ -527,7 +537,7 @@ def _is_inn_valid(digits: str) -> bool:
 
 
 def _is_snils_valid(digits: str) -> bool:
-    if not digits.isdigit() or len(digits) != 11:
+    if not _is_ascii_digits(digits) or len(digits) != 11:
         return False
     body = digits[:9]
     if int(body) <= 1001998:
@@ -540,7 +550,7 @@ def _is_snils_valid(digits: str) -> bool:
 
 
 def _is_ogrn_valid(digits: str) -> bool:
-    if not digits.isdigit():
+    if not _is_ascii_digits(digits):
         return False
     if len(digits) == 13:
         return (int(digits[:12]) % 11) % 10 == int(digits[12])
@@ -550,7 +560,7 @@ def _is_ogrn_valid(digits: str) -> bool:
 
 
 def _is_aba_rtn_valid(digits: str) -> bool:
-    if not digits.isdigit() or len(digits) != 9:
+    if not _is_ascii_digits(digits) or len(digits) != 9:
         return False
     w = (3, 7, 1, 3, 7, 1, 3, 7, 1)
     return sum(int(d) * m for d, m in zip(digits, w)) % 10 == 0
@@ -576,7 +586,10 @@ def _is_valid_jwt(token: str) -> bool:
     payload = _decode_b64url_json(parts[1])
     if header is None or payload is None:
         return False
-    return ("alg" in header or "typ" in header) and bool(parts[2])
+    sig = parts[2]
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", sig) or _PLACEHOLDER_VALUE_RE.match(sig):
+        return False
+    return "alg" in header or "typ" in header
 
 
 def _is_valid_pem(value: str) -> bool:
@@ -614,9 +627,21 @@ def check_artifact_valid(label: str, value: str) -> bool:
         return _is_luhn_valid(digits)
     if norm_label in {"finance.iban", "iban"}:
         compact = re.sub(r"\s+", "", val)
-        return len(compact) >= 15 and compact[:2].isalpha() and compact[2:4].isdigit() and _is_mod97_valid(compact, rearrange=True)
+        return (
+            len(compact) >= 15
+            and compact[:2].isascii()
+            and compact[:2].isalpha()
+            and _is_ascii_digits(compact[2:4])
+            and _is_mod97_valid(compact, rearrange=True)
+        )
     if norm_label in {"finance.lei", "lei"}:
-        return len(val) == 20 and val[:18].isalnum() and val[18:].isdigit() and _is_mod97_valid(val, rearrange=False)
+        return (
+            len(val) == 20
+            and val[:18].isascii()
+            and val[:18].isalnum()
+            and _is_ascii_digits(val[18:])
+            and _is_mod97_valid(val, rearrange=False)
+        )
     if norm_label in {"ru.inn.10", "ru.inn.12", "inn"}:
         return _is_inn_valid(digits)
     if norm_label in {"ru.snils", "snils"}:
@@ -624,7 +649,7 @@ def check_artifact_valid(label: str, value: str) -> bool:
     if norm_label in {"ru.ogrn", "ru.ogrnip", "ogrn", "ogrnip"}:
         return _is_ogrn_valid(digits)
     if norm_label in {"us.npi", "npi"}:
-        return digits.isdigit() and len(digits) == 10 and _is_luhn_valid("80840" + digits)
+        return _is_ascii_digits(digits) and len(digits) == 10 and _is_luhn_valid("80840" + digits)
     if norm_label in {"us.rtn", "rtn"}:
         return _is_aba_rtn_valid(digits)
     if norm_label in {"secret.jwt", "jwt", "json web token"}:
@@ -827,10 +852,10 @@ def is_ru_ul_record(record: dict[str, Any]) -> bool:
     ogrn = str(record.get("ogrn") or "").strip()
 
     if inn:
-        if not inn.isdigit() or len(inn) != 10:
+        if not _is_ascii_digits(inn) or len(inn) != 10:
             return False
     if ogrn:
-        if not ogrn.isdigit() or len(ogrn) != 13:
+        if not _is_ascii_digits(ogrn) or len(ogrn) != 13:
             return False
 
     return bool(inn or ogrn)
@@ -865,6 +890,21 @@ def _find_first_text(root: ET.Element, *names: str) -> str:
             if text:
                 return text
     return ""
+
+
+def _ru_passport_date_sort_key(date_str: str) -> tuple[int, tuple[int, int, int], str]:
+    """Normalize YYYYMMDD, YYYY-MM-DD, and DD.MM.YYYY passport dates to sortable (YYYY, MM, DD)."""
+    cleaned = date_str.strip()
+    m_compact = re.fullmatch(r"(\d{4})(\d{2})(\d{2})(?:[T\s].*)?", cleaned)
+    if m_compact:
+        return (1, (int(m_compact.group(1)), int(m_compact.group(2)), int(m_compact.group(3))), "")
+    m_iso = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})(?:[T\s].*)?", cleaned)
+    if m_iso:
+        return (1, (int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))), "")
+    m_ru = re.fullmatch(r"(\d{1,2})\.(\d{1,2})\.(\d{4})(?:\s.*)?", cleaned)
+    if m_ru:
+        return (1, (int(m_ru.group(3)), int(m_ru.group(2)), int(m_ru.group(1))), "")
+    return (0, (0, 0, 0), cleaned)
 
 
 def parse_ru_opendata_passport(xml_payload: str | bytes) -> RuPassportInfo:
@@ -912,8 +952,8 @@ def parse_ru_opendata_passport(xml_payload: str | bytes) -> RuPassportInfo:
     if not versions:
         raise ValueError("Russian open data XML passport contains no dataversion source URL")
 
-    # Sort descending by date string (YYYYMMDD / ISO-8601) preserving order on ties
-    sorted_versions = sorted(versions, key=lambda item: item[0], reverse=True)
+    # Sort descending by normalized date (YYYYMMDD / YYYY-MM-DD / DD.MM.YYYY) preserving order on ties
+    sorted_versions = sorted(versions, key=lambda item: _ru_passport_date_sort_key(item[0]), reverse=True)
     latest_date, latest_url = sorted_versions[0]
 
     parsed = urlparse(latest_url)
