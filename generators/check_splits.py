@@ -52,7 +52,7 @@ FORBIDDEN_TIER_S_ORIGINS: frozenset[str] = frozenset({
     "valid_synthetic",
     "local_byod",
 })
-FORBIDDEN_HOSTED_OSS_SOURCES: frozenset[str] = frozenset({"code_search_net_mit", "oss_tarballs"})
+FORBIDDEN_HOSTED_OSS_SOURCES: frozenset[str] = frozenset({"code_search_net_mit", "oss_tarballs", "the_stack_smol"})
 
 # Built-in + future_plugin format registry fallback (aligned with design.md §5.1).
 BUILTIN_V2_FORMATS: frozenset[str] = frozenset({
@@ -569,12 +569,25 @@ def check_hosted_splits(
                 eval_only = obj.get("eval_only")
                 if not isinstance(eval_only, bool):
                     errors.append(f"{loc}: 'eval_only' must be a bool")
-                src_id = str(obj.get("source_id") or obj.get("host_source") or "").strip().lower()
-                if src_id in FORBIDDEN_HOSTED_OSS_SOURCES:
-                    errors.append(f"{loc}: forbidden unlabeled OSS host source_id={src_id!r}")
-                if src_id in ("cluener2020", "loghub") and prov != "tier_b":
-                    errors.append(f"{loc}: Tier B host source_id={src_id!r} must set provenance_tier='tier_b'")
-                if (prov == "tier_b" or src_id in ("cluener2020", "loghub")) and eval_only is not True:
+                raw_source_id = obj.get("source_id")
+                raw_host_source = obj.get("host_source")
+                norm_source_id = raw_source_id.strip().lower() if isinstance(raw_source_id, str) else ""
+                norm_host_source = raw_host_source.strip().lower() if isinstance(raw_host_source, str) else ""
+                if norm_source_id and norm_host_source and norm_source_id != norm_host_source:
+                    errors.append(
+                        f"{loc}: mismatched source_id={norm_source_id!r} and host_source={norm_host_source!r}"
+                    )
+                present_sources = {s for s in (norm_source_id, norm_host_source) if s}
+                if not present_sources:
+                    errors.append(f"{loc}: missing 'source_id' and 'host_source'")
+                for s_val in sorted(present_sources):
+                    if s_val in FORBIDDEN_HOSTED_OSS_SOURCES:
+                        errors.append(f"{loc}: forbidden unlabeled OSS host source={s_val!r}")
+                if (present_sources & {"cluener2020", "loghub"}) and prov != "tier_b":
+                    errors.append(
+                        f"{loc}: Tier B host source={sorted(present_sources)!r} must set provenance_tier='tier_b'"
+                    )
+                if (prov == "tier_b" or (present_sources & {"cluener2020", "loghub"})) and eval_only is not True:
                     errors.append(f"{loc}: Tier B hosted record must set eval_only=True")
 
                 sgid = obj.get("source_group_id")
@@ -887,6 +900,7 @@ def check_documents_v2(
         return [f"Empty documents_v2 manifest: {manifest_path}"]
 
     registry_map = _load_v2_format_registry(format_registry)
+    docs_v2_resolved = docs_v2_dir.resolve()
     errors: list[str] = []
     seen_paths: set[str] = set()
 
@@ -899,6 +913,19 @@ def check_documents_v2(
 
         if not isinstance(rel_path, str) or not rel_path:
             errors.append(f"{loc}: missing or empty 'rel_path'")
+            continue
+        rel_obj = Path(rel_path)
+        if rel_obj.is_absolute():
+            errors.append(f"{loc}: rel_path must be relative, got '{rel_path}'")
+            continue
+        fpath = docs_v2_dir / rel_obj
+        try:
+            fpath_resolved = fpath.resolve()
+        except OSError as exc:
+            errors.append(f"{loc}: invalid rel_path '{rel_path}': {exc}")
+            continue
+        if not fpath_resolved.is_relative_to(docs_v2_resolved) or fpath_resolved == docs_v2_resolved:
+            errors.append(f"{loc}: rel_path escapes documents_v2 directory: '{rel_path}'")
             continue
         if rel_path in seen_paths:
             errors.append(f"{loc}: duplicate rel_path '{rel_path}'")
@@ -916,11 +943,14 @@ def check_documents_v2(
                 f"{loc}: support_tier '{support_tier}' mismatches FORMAT_REGISTRY tier '{registry_map[fmt]}' for '{fmt}'"
             )
 
+        if status not in ("generated", "not_generated_missing_tool"):
+            errors.append(f"{loc}: invalid status '{status}'")
+            continue
+
         if status == "not_generated_missing_tool":
             # Missing external CLI tool (e.g. 7z, rar, soffice) must not fail validation.
             continue
 
-        fpath = docs_v2_dir / rel_path
         if not fpath.is_file() or fpath.stat().st_size == 0:
             errors.append(f"{loc}: missing or empty documents_v2 file '{fpath}'")
 
@@ -930,11 +960,28 @@ def check_documents_v2(
             if not isinstance(counts, dict) or not isinstance(values, list):
                 errors.append(f"{loc}: expected_counts_by_detector/expected_values invalid types")
             else:
-                actual_counts = Counter(v.get("detector_key") for v in values if isinstance(v, dict))
-                if dict(actual_counts) != counts:
-                    errors.append(
-                        f"{loc}: expected_counts_by_detector {counts} != values counts {dict(actual_counts)}"
-                    )
+                bad_val = False
+                det_keys: list[str] = []
+                for idx, v in enumerate(values):
+                    if not isinstance(v, dict):
+                        errors.append(f"{loc}: expected_values[{idx}] must be an object")
+                        bad_val = True
+                        continue
+                    dk = v.get("detector_key")
+                    val = v.get("value")
+                    if not isinstance(dk, str) or not dk or not isinstance(val, str):
+                        errors.append(
+                            f"{loc}: expected_values[{idx}] must have non-empty string 'detector_key' and string 'value'"
+                        )
+                        bad_val = True
+                        continue
+                    det_keys.append(dk)
+                if not bad_val:
+                    actual_counts = Counter(det_keys)
+                    if dict(actual_counts) != counts:
+                        errors.append(
+                            f"{loc}: expected_counts_by_detector {counts} != values counts {dict(actual_counts)}"
+                        )
 
     return errors
 

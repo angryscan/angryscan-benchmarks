@@ -37,9 +37,27 @@ if str(REPO_ROOT) not in sys.path:
 try:
     from ._synth import ALL_103_DETECTORS
     from ._synth_v2 import SURFACE_STRATA, gen_value_with_meta_v2
+    from .check_splits import (
+        _MINHASH_LSH_BANDS,
+        _MINHASH_LSH_ROWS,
+        MAX_CROSS_SPLIT_MINHASH_JACCARD,
+        char_utf8_5gram_shingles,
+        compute_minhash_signature,
+        exact_jaccard,
+        normalize_skeleton_text,
+    )
 except ImportError:
     from _synth import ALL_103_DETECTORS
     from _synth_v2 import SURFACE_STRATA, gen_value_with_meta_v2
+    from check_splits import (
+        _MINHASH_LSH_BANDS,
+        _MINHASH_LSH_ROWS,
+        MAX_CROSS_SPLIT_MINHASH_JACCARD,
+        char_utf8_5gram_shingles,
+        compute_minhash_signature,
+        exact_jaccard,
+        normalize_skeleton_text,
+    )
 
 from datasets.adapters import (  # noqa: E402
     build_char_to_byte_offsets,
@@ -56,10 +74,38 @@ MEDIUMS: tuple[str, ...] = ("text", "record")
 DEFAULT_HOLDOUT_PER_DETECTOR = 50
 MIN_HOLDOUT_PER_DETECTOR = 30
 DEFAULT_SEED = 20250404
+MIN_HOST_SEGMENT_CHARS = 20
 
 ALLOWED_TIER_A_HOST_SOURCES: frozenset[str] = frozenset({"nerel", "tab", "creddata", "creddata_f"})
 ALLOWED_TIER_B_HOST_SOURCES: frozenset[str] = frozenset({"cluener2020", "loghub"})
-FORBIDDEN_OSS_HOST_SOURCES: frozenset[str] = frozenset({"code_search_net_mit", "oss_tarballs"})
+FORBIDDEN_OSS_HOST_SOURCES: frozenset[str] = frozenset({"code_search_net_mit", "oss_tarballs", "the_stack_smol"})
+NON_HOST_REGISTRY_SOURCES: frozenset[str] = frozenset({
+    "factrueval_2016",
+    "gleif",
+    "ffiec_nic",
+    "cms_nppes",
+    "fdic",
+    "irs_eo_bmf",
+    "sec_edgar",
+    "ofac_sdn",
+    "fns_opendata_ul",
+    "cbr_bik_ed807",
+    "rosobrnadzor_fbdrl",
+    "doclaynet",
+    "cuad",
+    "spamassassin",
+    "geonames",
+    "code_search_net_mit",
+    "oss_tarballs",
+    "hivetrace_pii_bench",
+    "secretbench",
+    "fpsecretbench",
+    "bigcode_pii",
+    "the_stack_smol",
+    "rurebus",
+    "wikipedia",
+    "local_corpus",
+})
 
 _NEREL_SCHEMA_SCOPE: tuple[str, ...] = ALL_103_DETECTORS
 _TAB_SCHEMA_SCOPE: tuple[str, ...] = ("PERSON", "CODE", "LOC", "ORG", "DEM", "DATETIME", "QUANTITY", "MISC")
@@ -230,10 +276,6 @@ def _strong_record_col(detector_key: str) -> str:
     return detector_key.replace(".", "_")
 
 
-def _norm_skeleton(text: str) -> str:
-    return re.sub(r"\s+", " ", text.lower()).strip()
-
-
 def _sha256_hex(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -244,14 +286,21 @@ def _sha256_hex(text: str) -> str:
 
 
 def validate_output_dir(out_dir: Path, repo_root: Path = REPO_ROOT) -> Path:
-    """Protect tracked `splits/` from any real-hosted writes."""
-    resolved = out_dir.resolve()
+    """Protect tracked repository paths and `splits/` from any real-hosted writes."""
+    resolved = out_dir.expanduser().resolve()
+    resolved_root = repo_root.resolve()
+    allowed_cache = (repo_root / ".cache").resolve()
+    if resolved == resolved_root or resolved.is_relative_to(resolved_root):
+        if resolved != allowed_cache and not resolved.is_relative_to(allowed_cache):
+            raise HostPolicyError(
+                f"Refusing to write real-hosted data inside repository outside .cache/: {out_dir}"
+            )
     tracked_splits = (repo_root / "splits").resolve()
-    if resolved == tracked_splits or tracked_splits in resolved.parents:
+    if resolved == tracked_splits or resolved.is_relative_to(tracked_splits):
         raise HostPolicyError(f"Refusing to write real-hosted data into tracked splits/: {out_dir}")
     if out_dir.name == "splits" or resolved.name == "splits":
         raise HostPolicyError(f"Refusing to write real-hosted data into protected directory named 'splits': {out_dir}")
-    if "splits" in out_dir.parts and "hosted_splits" not in out_dir.parts:
+    if "splits" in resolved.parts and "hosted_splits" not in resolved.parts:
         raise HostPolicyError(f"Refusing to write real-hosted data inside a 'splits' path: {out_dir}")
     return resolved
 
@@ -445,7 +494,13 @@ def _spans_are_utf8_bytes(text: str, obj: dict[str, Any], raw_spans: list[Any]) 
             continue
         s, e = sp.get("start"), sp.get("end")
         val = sp.get("value")
-        if not isinstance(s, int) or not isinstance(e, int) or not isinstance(val, str):
+        if (
+            not isinstance(s, int)
+            or isinstance(s, bool)
+            or not isinstance(e, int)
+            or isinstance(e, bool)
+            or not isinstance(val, str)
+        ):
             continue
         byte_match = e <= len(raw_bytes) and raw_bytes[s:e].decode("utf-8", errors="ignore") == val
         char_match = e <= len(text) and text[s:e] == val
@@ -453,7 +508,7 @@ def _spans_are_utf8_bytes(text: str, obj: dict[str, Any], raw_spans: list[Any]) 
             return True
         if char_match and not byte_match:
             return False
-    return len(raw_bytes) != len(text)
+    return False
 
 
 def _load_nerel_hosts(src_dir: Path) -> list[HostSegment]:
@@ -461,8 +516,10 @@ def _load_nerel_hosts(src_dir: Path) -> list[HostSegment]:
     txt_files = sorted(src_dir.rglob("*.txt"))
     for txt_path in txt_files:
         ann_path = txt_path.with_suffix(".ann")
+        if not ann_path.is_file():
+            continue
         text = txt_path.read_text(encoding="utf-8")
-        ann_text = ann_path.read_text(encoding="utf-8") if ann_path.is_file() else ""
+        ann_text = ann_path.read_text(encoding="utf-8")
         doc_id = txt_path.relative_to(src_dir).with_suffix("").as_posix()
         norm = normalize_nerel_document(
             doc_id=doc_id,
@@ -493,18 +550,23 @@ def _load_nerel_hosts(src_dir: Path) -> list[HostSegment]:
             text = str(obj.get("text") or "")
             if not text.strip():
                 continue
-            ann_text = str(obj.get("ann_text") or "")
+            raw_ann_text = obj.get("ann_text")
+            raw_spans = obj.get("spans")
+            has_ann_text = isinstance(raw_ann_text, str)
+            has_spans_list = isinstance(raw_spans, list)
+            if not has_ann_text and not has_spans_list:
+                continue
             group_id = str(obj.get("source_group_id") or f"nerel:{doc_id}")
-            if ann_text or not isinstance(obj.get("spans"), list):
+            if has_ann_text and (raw_ann_text.strip() or not has_spans_list):
                 norm = normalize_nerel_document(
                     doc_id=doc_id,
                     text=text,
-                    ann_text=ann_text,
+                    ann_text=raw_ann_text,
                     source_group_id=group_id,
                 )
                 char_spans = _byte_spans_to_char_spans(norm["text"], norm["spans"])
-            elif _spans_are_utf8_bytes(text, obj, obj["spans"]):
-                char_spans = _byte_spans_to_char_spans(text, obj["spans"])
+            elif _spans_are_utf8_bytes(text, obj, raw_spans):
+                char_spans = _byte_spans_to_char_spans(text, raw_spans)
             else:
                 char_spans = [
                     HostSpan(
@@ -515,7 +577,7 @@ def _load_nerel_hosts(src_dir: Path) -> list[HostSegment]:
                         value=text[int(sp["start"]):int(sp["end"])],
                         artifact_valid=bool(sp.get("artifact_valid", True)),
                     )
-                    for sp in obj["spans"]
+                    for sp in raw_spans
                 ]
             segments.extend(
                 _segments_from_normalized(
@@ -542,21 +604,56 @@ def _load_tab_hosts(src_dir: Path) -> list[HostSegment]:
         for idx, doc in enumerate(_load_json_or_jsonl(fpath)):
             if not isinstance(doc.get("text"), str) or not doc["text"].strip():
                 continue
-            no_mask_ranges = _tab_no_mask_char_ranges(doc)
-            norm = normalize_tab_document(doc)
-            char_spans = _byte_spans_to_char_spans(norm["text"], norm["spans"])
-            group_id = str(norm["source_group_id"])
+            has_raw_tab = isinstance(doc.get("entity_mentions"), list) or isinstance(doc.get("annotations"), dict)
+            has_norm_spans = isinstance(doc.get("spans"), list)
+            if not has_raw_tab and not has_norm_spans:
+                continue
+
+            if has_raw_tab:
+                no_mask_ranges = _tab_no_mask_char_ranges(doc)
+                norm = normalize_tab_document(doc)
+                base_doc_id = norm["doc_id"]
+                text = norm["text"]
+                char_spans = _byte_spans_to_char_spans(text, norm["spans"])
+                group_id = str(norm["source_group_id"])
+            else:
+                base_doc_id = str(doc.get("doc_id") or doc.get("id") or f"{fpath.stem}_{idx}")
+                text = doc["text"]
+                raw_spans = doc["spans"]
+                if doc.get("provenance_tier") or doc.get("source_id") == "tab" or _spans_are_utf8_bytes(text, doc, raw_spans):
+                    all_spans = _byte_spans_to_char_spans(text, raw_spans)
+                else:
+                    all_spans = [
+                        HostSpan(
+                            char_start=int(sp["start"]),
+                            char_end=int(sp["end"]),
+                            label=str(sp.get("label", "")),
+                            detector_key=sp.get("detector_key"),
+                            value=text[int(sp["start"]):int(sp["end"])],
+                            artifact_valid=bool(sp.get("artifact_valid", True)),
+                        )
+                        for sp in raw_spans
+                        if isinstance(sp, dict)
+                    ]
+                no_mask_ranges = [
+                    (sp.char_start, sp.char_end)
+                    for sp in all_spans
+                    if sp.label.strip().upper() == "NO_MASK"
+                ]
+                char_spans = [sp for sp in all_spans if sp.label.strip().upper() != "NO_MASK"]
+                group_id = str(doc.get("case_id") or doc.get("source_group_id") or base_doc_id)
+
             if not group_id.startswith("tab:"):
                 group_id = f"tab:{group_id}"
 
             clean_segments.extend(
                 _segments_from_normalized(
-                    base_doc_id=norm["doc_id"],
+                    base_doc_id=base_doc_id,
                     source_id="tab",
                     source_group_id=group_id,
                     provenance_tier="tier_a",
                     eval_only=False,
-                    text=norm["text"],
+                    text=text,
                     char_spans=char_spans,
                     excluded_ranges=no_mask_ranges,
                     schema_scope=_TAB_SCHEMA_SCOPE,
@@ -649,32 +746,33 @@ def _load_cluener2020_hosts(src_dir: Path) -> list[HostSegment]:
 
             doc_id = str(obj.get("doc_id") or obj.get("id") or f"{fpath.stem}_{idx}")
             group_id = str(obj.get("source_group_id") or f"cluener2020:{doc_id}")
-            gold: list[HostSpan] = []
             label_dict = obj.get("label")
-            if isinstance(label_dict, dict):
-                for ent_type, mentions in sorted(label_dict.items()):
-                    if not isinstance(mentions, dict):
+            if not isinstance(label_dict, dict):
+                continue
+            gold: list[HostSpan] = []
+            for ent_type, mentions in sorted(label_dict.items()):
+                if not isinstance(mentions, dict):
+                    continue
+                for surface, spans in mentions.items():
+                    if not isinstance(spans, list):
                         continue
-                    for surface, spans in mentions.items():
-                        if not isinstance(spans, list):
+                    for pair in spans:
+                        if not isinstance(pair, list) or len(pair) != 2:
                             continue
-                        for pair in spans:
-                            if not isinstance(pair, list) or len(pair) != 2:
-                                continue
-                            s_raw, e_raw = int(pair[0]), int(pair[1])
-                            e_excl = e_raw + 1 if raw_text[s_raw : e_raw + 1] == surface else e_raw
-                            if ltrim <= s_raw < e_excl <= trimmed_end:
-                                c_s = s_raw - ltrim
-                                c_e = e_excl - ltrim
-                                gold.append(
-                                    HostSpan(
-                                        char_start=c_s,
-                                        char_end=c_e,
-                                        label=str(ent_type).upper(),
-                                        detector_key=None,
-                                        value=text[c_s:c_e],
-                                    )
+                        s_raw, e_raw = int(pair[0]), int(pair[1])
+                        e_excl = e_raw + 1 if raw_text[s_raw : e_raw + 1] == surface else e_raw
+                        if ltrim <= s_raw < e_excl <= trimmed_end:
+                            c_s = s_raw - ltrim
+                            c_e = e_excl - ltrim
+                            gold.append(
+                                HostSpan(
+                                    char_start=c_s,
+                                    char_end=c_e,
+                                    label=str(ent_type).upper(),
+                                    detector_key=None,
+                                    value=text[c_s:c_e],
                                 )
+                            )
             segments.append(
                 HostSegment(
                     host_doc_id=f"cluener2020:{doc_id}",
@@ -776,20 +874,25 @@ def _resolve_source_dirs(
     host_sources: Iterable[str] | None,
 ) -> list[tuple[str, Path]]:
     """Discover and policy-check host source directories under `hosts_dir`."""
-    if not hosts_dir.exists() or not hosts_dir.is_dir():
-        raise FileNotFoundError(f"Hosts directory does not exist: {hosts_dir}")
-
-    requested = tuple(s.strip().lower() for s in host_sources) if host_sources is not None else None
+    allowed_all = ALLOWED_TIER_A_HOST_SOURCES | ALLOWED_TIER_B_HOST_SOURCES
+    requested = tuple(s.strip().lower() for s in host_sources if s.strip()) if host_sources is not None else None
     if requested is not None:
+        if not requested:
+            raise ValueError("host_sources must not be empty when specified")
         for src_id in requested:
-            if src_id in FORBIDDEN_OSS_HOST_SOURCES:
+            if src_id in FORBIDDEN_OSS_HOST_SOURCES or src_id in NON_HOST_REGISTRY_SOURCES:
                 raise HostPolicyError(
-                    f"Unlabeled OSS repository {src_id!r} is strictly forbidden as a Real-Hosted Valid Injection host."
+                    f"Source {src_id!r} is forbidden as a Real-Hosted Valid Injection host."
                 )
+            if src_id not in allowed_all:
+                raise ValueError(f"Unknown host source {src_id!r}; expected one of {sorted(allowed_all)}")
             if src_id in ALLOWED_TIER_B_HOST_SOURCES and not allow_restricted:
                 raise HostPolicyError(
                     f"Tier B host {src_id!r} requires --allow-restricted and must carry eval_only=true."
                 )
+
+    if not hosts_dir.exists() or not hosts_dir.is_dir():
+        raise FileNotFoundError(f"Hosts directory does not exist: {hosts_dir}")
 
     # Check if hosts_dir itself is named as a forbidden or Tier B source
     dir_name = hosts_dir.name.lower()
@@ -801,7 +904,15 @@ def _resolve_source_dirs(
         raise HostPolicyError(
             f"Tier B host {dir_name!r} requires --allow-restricted."
         )
-    if dir_name in ALLOWED_TIER_A_HOST_SOURCES or dir_name in ALLOWED_TIER_B_HOST_SOURCES:
+    if dir_name in allowed_all:
+        if requested is not None:
+            missing = [
+                src_id
+                for src_id in requested
+                if src_id != dir_name and not (dir_name == "creddata" and src_id == "creddata_f")
+            ]
+            if missing:
+                raise ValueError(f"Requested host source(s) not found under {hosts_dir}: {missing}")
         return [(dir_name, hosts_dir)]
 
     candidate_roots = [hosts_dir]
@@ -816,10 +927,12 @@ def _resolve_source_dirs(
                         )
             candidate_roots.append(sub_path)
 
-    is_tier_a_cache = dir_name == "tier_a"
     discovered: dict[str, Path] = {}
     saw_forbidden_oss: list[str] = []
     for root in candidate_roots:
+        root_name = root.name.lower()
+        is_tier_a_cache = root_name == "tier_a"
+        is_tier_b_cache = root_name == "tier_b"
         for child in sorted(root.iterdir()):
             if not child.is_dir():
                 continue
@@ -829,7 +942,11 @@ def _resolve_source_dirs(
             if requested is None:
                 if cname in FORBIDDEN_OSS_HOST_SOURCES:
                     saw_forbidden_oss.append(cname)
-                    if not is_tier_a_cache:
+                    is_expected_cache_oss = (
+                        (is_tier_a_cache and cname in ("code_search_net_mit", "oss_tarballs"))
+                        or (is_tier_b_cache and cname == "the_stack_smol")
+                    )
+                    if not is_expected_cache_oss:
                         raise HostPolicyError(
                             f"Unlabeled OSS repository {cname!r} is strictly forbidden as a Real-Hosted Valid Injection host."
                         )
@@ -838,10 +955,21 @@ def _resolve_source_dirs(
                     raise HostPolicyError(
                         f"Tier B host {cname!r} requires --allow-restricted."
                     )
-            if requested is not None and cname not in requested:
-                continue
+            else:
+                matches_requested = cname in requested or (cname == "creddata" and "creddata_f" in requested)
+                if not matches_requested:
+                    continue
             if cname in ALLOWED_TIER_A_HOST_SOURCES or (allow_restricted and cname in ALLOWED_TIER_B_HOST_SOURCES):
                 discovered[cname] = child
+
+    if requested is not None:
+        missing = [
+            src_id
+            for src_id in requested
+            if src_id not in discovered and not (src_id == "creddata_f" and "creddata" in discovered)
+        ]
+        if missing:
+            raise ValueError(f"Requested host source(s) not found under {hosts_dir}: {missing}")
 
     if not discovered and saw_forbidden_oss:
         raise HostPolicyError(
@@ -1062,7 +1190,7 @@ def _inject_text_case(
         "host_source": seg.source_id,
         "source_group_id": seg.source_group_id,
         "host_doc_id": seg.host_doc_id,
-        "host_skeleton_hash": _sha256_hex(_norm_skeleton(seg.text)),
+        "host_skeleton_hash": _sha256_hex(normalize_skeleton_text(seg.text)),
         "injected_block_span": [block_b_start, block_b_end],
         "medium": "text",
         "profile": "high_recall" if context_level == "bare" else "balanced",
@@ -1169,7 +1297,7 @@ def _inject_record_case(
         "host_source": seg.source_id,
         "source_group_id": seg.source_group_id,
         "host_doc_id": seg.host_doc_id,
-        "host_skeleton_hash": _sha256_hex(_norm_skeleton(seg.text)),
+        "host_skeleton_hash": _sha256_hex(normalize_skeleton_text(seg.text)),
         "injected_field_index": target_idx,
         "medium": "record",
         "profile": "high_recall" if context_level == "bare" else "balanced",
@@ -1188,6 +1316,75 @@ def _inject_record_case(
     return rec
 
 
+def _deduplicate_splits_by_skeleton(
+    split_segments: dict[str, list[HostSegment]],
+    *,
+    max_jaccard: float = MAX_CROSS_SPLIT_MINHASH_JACCARD,
+) -> dict[str, list[HostSegment]]:
+    """Drop segments whose normalized skeleton or 5-gram Jaccard > max_jaccard is taken by a higher-priority split."""
+    prior_hashes: set[str] = set()
+    prior_shingles: list[set[bytes]] = []
+    lsh_buckets: dict[tuple[int, tuple[int, ...]], list[int]] = defaultdict(list)
+    deduped: dict[str, list[HostSegment]] = {}
+
+    for split in ("holdout", "dev", "train"):
+        kept: list[HostSegment] = []
+        decision_cache: dict[str, bool] = {}
+        accepted_this_split: dict[str, tuple[str, set[bytes], tuple[int, ...]]] = {}
+
+        for seg in split_segments[split]:
+            norm_skel = normalize_skeleton_text(seg.text)
+            if not norm_skel:
+                continue
+            if norm_skel in decision_cache:
+                if decision_cache[norm_skel]:
+                    kept.append(seg)
+                continue
+
+            skel_hash = _sha256_hex(norm_skel)
+            if skel_hash in prior_hashes:
+                decision_cache[norm_skel] = False
+                continue
+
+            shingles = char_utf8_5gram_shingles(norm_skel)
+            sig = compute_minhash_signature(shingles)
+            if len(prior_shingles) <= 300:
+                candidates: Iterable[int] = range(len(prior_shingles))
+            else:
+                cand_set: set[int] = set()
+                for band_idx in range(_MINHASH_LSH_BANDS):
+                    start = band_idx * _MINHASH_LSH_ROWS
+                    band_key = (band_idx, sig[start : start + _MINHASH_LSH_ROWS])
+                    cand_set.update(lsh_buckets.get(band_key, ()))
+                candidates = cand_set
+
+            is_dup = any(exact_jaccard(shingles, prior_shingles[idx]) > max_jaccard for idx in candidates)
+            if is_dup:
+                decision_cache[norm_skel] = False
+                continue
+
+            decision_cache[norm_skel] = True
+            kept.append(seg)
+            if norm_skel not in accepted_this_split:
+                accepted_this_split[norm_skel] = (skel_hash, shingles, sig)
+
+        if not kept:
+            raise ValueError(
+                f"Split {split!r} has no remaining host segments after cross-split skeleton deduplication"
+            )
+        deduped[split] = kept
+
+        for skel_hash, shingles, sig in accepted_this_split.values():
+            prior_hashes.add(skel_hash)
+            idx = len(prior_shingles)
+            prior_shingles.append(shingles)
+            for band_idx in range(_MINHASH_LSH_BANDS):
+                start = band_idx * _MINHASH_LSH_ROWS
+                lsh_buckets[(band_idx, sig[start : start + _MINHASH_LSH_ROWS])].append(idx)
+
+    return deduped
+
+
 def generate_hosted_splits(
     hosts_dir: Path,
     *,
@@ -1204,12 +1401,21 @@ def generate_hosted_splits(
         )
 
     rng = random.Random(seed)
-    segments = load_host_segments(
+    raw_segments = load_host_segments(
         hosts_dir,
         allow_restricted=allow_restricted,
         host_sources=host_sources,
     )
-    split_segments = split_groups_pre_injection(segments, rng)
+    segments = [
+        seg
+        for seg in raw_segments
+        if len(normalize_skeleton_text(seg.text)) >= MIN_HOST_SEGMENT_CHARS
+    ]
+    if not segments:
+        raise ValueError(
+            f"No host segments >= {MIN_HOST_SEGMENT_CHARS} normalized chars found under {hosts_dir}"
+        )
+    split_segments = _deduplicate_splits_by_skeleton(split_groups_pre_injection(segments, rng))
 
     per_split_counts: dict[str, int] = {
         "train": holdout_per_detector,

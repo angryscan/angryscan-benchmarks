@@ -526,7 +526,7 @@ class CheckSplitsV2Tests(unittest.TestCase):
             weak_rec = next(r for r in holdout_recs if r["context_level"] == "weak")
             skel = _extract_host_skeleton(weak_rec)
             self.assertNotIn("данные:", skel)
-            self.assertNotIn("value=", skel)
+            self.assertNotIn("значение=", skel)
 
             # Verify host_skeleton_hash cross-split overlap detection
             holdout_rows[0]["host_skeleton_hash"] = train_rows[0]["host_skeleton_hash"]
@@ -829,6 +829,299 @@ class HostAdapterAlignmentAndBoundaryTests(unittest.TestCase):
             cl_segs = [s for s in segs if s.source_id == "cluener2020"]
             self.assertEqual(len(cl_segs), 1)
             self.assertEqual([sp.value for sp in cl_segs[0].gold_spans], ["张明", "清华大学"])
+
+    def test_cache_tier_a_and_tier_b_discovery_and_requested_source_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tier_a = root / ".cache" / "tier_a"
+            _make_synthetic_hosts(tier_a)
+            (tier_a / "code_search_net_mit").mkdir(parents=True)
+            (tier_a / "oss_tarballs").mkdir(parents=True)
+            (tier_a / "gleif").mkdir(parents=True)
+
+            tier_b = root / ".cache" / "tier_b"
+            cluener_dir = tier_b / "cluener2020"
+            cluener_dir.mkdir(parents=True)
+            (cluener_dir / "train.jsonl").write_text(
+                json.dumps(
+                    {
+                        "id": "cl_0",
+                        "text": "张明在北京清华大学参加了人工智能前沿技术研讨会。",
+                        "label": {"name": {"张明": [[0, 1]]}},
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            loghub_dir = tier_b / "loghub"
+            loghub_dir.mkdir(parents=True)
+            (loghub_dir / "sys.log").write_text(
+                "2025-01-01 08:12:04 INFO dfs.DataNode: Received block blk_1001 from /storage/node-alpha\n",
+                encoding="utf-8",
+            )
+            (tier_b / "the_stack_smol").mkdir(parents=True)
+
+            # generate_all with hosts_dir=None uses .cache/, skips tier_b when allow_restricted=False
+            res_a = generate_all(root, mode="v2", holdout_per_detector=30, allow_restricted=False)
+            self.assertEqual(set(res_a["hosted_splits"]["sources_used"]), {"creddata_f", "nerel", "tab"})
+            self.assertEqual(check_hosted_splits(root / ".cache" / "hosted_splits", set(ALL_103_DETECTORS)), [])
+
+            # generate_all with hosts_dir=None and allow_restricted=True discovers both tier_a and tier_b
+            hosted_ab = root / ".cache" / "hosted_ab"
+            res_ab = generate_all(
+                root,
+                mode="v2",
+                hosted_out=hosted_ab,
+                holdout_per_detector=30,
+                allow_restricted=True,
+            )
+            self.assertEqual(
+                set(res_ab["hosted_splits"]["sources_used"]),
+                {"cluener2020", "creddata_f", "loghub", "nerel", "tab"},
+            )
+            self.assertEqual(check_hosted_splits(hosted_ab, set(ALL_103_DETECTORS)), [])
+
+            # write_hosted_splits directly on .cache with allow_restricted=True also succeeds
+            hosted_direct = root / ".cache" / "hosted_direct"
+            write_hosted_splits(
+                root / ".cache",
+                hosted_direct,
+                holdout_per_detector=30,
+                allow_restricted=True,
+                repo_root=root,
+            )
+            self.assertEqual(check_hosted_splits(hosted_direct, set(ALL_103_DETECTORS)), [])
+
+            # Explicit forbidden/non-host sources must raise HostPolicyError even with hosts_dir=None
+            for bad_src in ("code_search_net_mit", "the_stack_smol", "factrueval_2016", "hivetrace_pii_bench"):
+                with self.assertRaises(HostPolicyError, msg=f"Should reject non-host {bad_src}"):
+                    generate_all(
+                        root,
+                        mode="v2",
+                        hosted_out=root / ".cache" / f"bad_{bad_src}",
+                        holdout_per_detector=30,
+                        allow_restricted=True,
+                        host_sources=[bad_src],
+                    )
+            with self.assertRaises(HostPolicyError):
+                generate_all(
+                    root,
+                    mode="v2",
+                    hosted_out=root / ".cache" / "bad_tier_b",
+                    holdout_per_detector=30,
+                    allow_restricted=False,
+                    host_sources=["cluener2020"],
+                )
+            with self.assertRaises(ValueError):
+                generate_all(
+                    root,
+                    mode="v2",
+                    hosted_out=root / ".cache" / "bad_unknown",
+                    holdout_per_detector=30,
+                    host_sources=["unknown_typo_source"],
+                )
+            with self.assertRaises(ValueError):
+                write_hosted_splits(
+                    tier_a / "nerel",
+                    root / ".cache" / "bad_mismatch",
+                    holdout_per_detector=30,
+                    host_sources=["tab"],
+                    repo_root=root,
+                )
+
+    def test_deduplicates_boilerplate_and_cross_split_minhash_before_injection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hosts_dir = root / "hosts"
+            tab_dir = hosts_dir / "tab"
+            tab_dir.mkdir(parents=True)
+            shared_exact = "The Government contested that argument before the Chamber."
+            docs = [
+                {
+                    "doc_id": "echr_dup_1",
+                    "case_id": "case_dup_1",
+                    "text": (
+                        "THE FACTS\n"
+                        f"{shared_exact}\n"
+                        "The Court reiterates that the complaint must be declared admissible in part.\n"
+                        "First applicant Arthur Pendelton submitted bank records from Zurich."
+                    ),
+                    "entity_mentions": [],
+                },
+                {
+                    "doc_id": "echr_dup_2",
+                    "case_id": "case_dup_2",
+                    "text": (
+                        "THE FACTS\n"
+                        f"{shared_exact}\n"
+                        "The Court reiterates that the complaint must be declared admissible in full.\n"
+                        "Second applicant Beatrice Vance submitted medical invoices from Geneva."
+                    ),
+                    "entity_mentions": [],
+                },
+                {
+                    "doc_id": "echr_dup_3",
+                    "case_id": "case_dup_3",
+                    "text": (
+                        "THE FACTS\n"
+                        f"{shared_exact}\n"
+                        "Third applicant Charles Lindqvist filed an appeal before the Strasbourg registry."
+                    ),
+                    "entity_mentions": [],
+                },
+            ]
+            (tab_dir / "boilerplate.json").write_text(json.dumps(docs, ensure_ascii=False), encoding="utf-8")
+
+            out_dir = root / ".cache" / "hosted_splits"
+            write_hosted_splits(hosts_dir, out_dir, seed=77, holdout_per_detector=30, repo_root=root)
+            errors = check_hosted_splits(out_dir, set(ALL_103_DETECTORS))
+            self.assertEqual(errors, [], msg=f"Unexpected errors after boilerplate dedup: {errors}")
+
+            for split in ("train", "dev", "holdout"):
+                for jpath in (out_dir / split).glob("*.jsonl"):
+                    for line in jpath.read_text(encoding="utf-8").splitlines():
+                        if not line.strip():
+                            continue
+                        rec = json.loads(line)
+                        self.assertNotEqual(_extract_host_skeleton(rec), "the facts")
+
+    def test_ignores_unlabeled_nerel_and_cluener_and_supports_normalized_tab(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hosts_dir = root / "hosts"
+
+            # NEREL: README.txt without .ann, JSONL without ann_text/spans, and char-indexed Cyrillic JSONL without value
+            nerel_dir = hosts_dir / "nerel"
+            nerel_dir.mkdir(parents=True)
+            (nerel_dir / "README.txt").write_text(
+                "Unannotated repository documentation file that must be ignored.",
+                encoding="utf-8",
+            )
+            (nerel_dir / "annotated.txt").write_text(
+                "Иван Петров представил отчёт в Москве 10 мая 2024 года.",
+                encoding="utf-8",
+            )
+            (nerel_dir / "annotated.ann").write_text(
+                "T1\tPERSON 0 11\tИван Петров\n",
+                encoding="utf-8",
+            )
+            char_text = "Мария Сидорова выступила на конференции в Казани."
+            (nerel_dir / "extra.jsonl").write_text(
+                "\n".join(
+                    [
+                        json.dumps({"id": "no_ann", "text": "Неразмеченный текст без аннотаций и спанов."}, ensure_ascii=False),
+                        json.dumps(
+                            {
+                                "id": "char_no_val",
+                                "text": char_text,
+                                "spans": [{"start": 0, "end": len("Мария Сидорова"), "label": "PERSON"}],
+                            },
+                            ensure_ascii=False,
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # CLUENER2020: labeled train entry + unlabeled test.json entry without 'label'
+            cluener_dir = hosts_dir / "cluener2020"
+            cluener_dir.mkdir(parents=True)
+            (cluener_dir / "train.json").write_text(
+                json.dumps(
+                    {
+                        "id": "cl_ok",
+                        "text": "张明在北京清华大学参加了人工智能前沿技术研讨会。",
+                        "label": {"name": {"张明": [[0, 1]]}},
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            (cluener_dir / "test.json").write_text(
+                json.dumps({"id": "cl_unlabeled", "text": "这是没有标注的测试集句子，不应被加载为干净宿主。"}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+            # TAB: already-normalized Boundary 1 record + unlabeled metadata JSON without entity_mentions/annotations/spans
+            tab_dir = hosts_dir / "tab"
+            tab_dir.mkdir(parents=True)
+            tab_norm = adapters.normalize_tab_document(
+                {
+                    "doc_id": "tab_b1",
+                    "case_id": "case_b1",
+                    "text": "Applicant Elena Rostova submitted a memorandum №5 in Vienna.",
+                    "entity_mentions": [
+                        {"start_offset": 10, "end_offset": 23, "entity_type": "PERSON", "identifier_type": "DIRECT"}
+                    ],
+                }
+            )
+            (tab_dir / "tab_norm.jsonl").write_text(json.dumps(tab_norm, ensure_ascii=False) + "\n", encoding="utf-8")
+            (tab_dir / "meta.json").write_text(
+                json.dumps({"id": "tab_meta_skip", "text": "Unlabeled TAB metadata text without mentions or spans."}),
+                encoding="utf-8",
+            )
+
+            segs = load_host_segments(hosts_dir, allow_restricted=True)
+            doc_ids = {s.host_doc_id for s in segs}
+            self.assertNotIn("nerel:README:seg0", doc_ids)
+            self.assertNotIn("nerel:no_ann:seg0", doc_ids)
+            self.assertNotIn("cluener2020:cl_unlabeled", doc_ids)
+            self.assertNotIn("tab:tab_meta_skip:seg0", doc_ids)
+
+            char_seg = next(s for s in segs if s.host_doc_id == "nerel:char_no_val:seg0")
+            self.assertEqual([sp.value for sp in char_seg.gold_spans], ["Мария Сидорова"])
+
+            tab_seg = next(s for s in segs if s.host_doc_id == "tab:tab_b1:seg0")
+            self.assertEqual([sp.value for sp in tab_seg.gold_spans], ["Elena Rostova"])
+
+    def test_path_boundaries_host_source_mismatch_and_documents_v2_strictness(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            valid_hosts = root / "valid_hosts"
+            _make_synthetic_hosts(valid_hosts)
+
+            # validate_output_dir rejects writing inside repo_root outside .cache/
+            for bad_out in (root / "documents", root / "datasets", root / "negative_noise"):
+                with self.assertRaises(HostPolicyError):
+                    write_hosted_splits(valid_hosts, bad_out, holdout_per_detector=30, repo_root=root)
+
+            # check_documents_v2 rejects path traversal, bad status, and non-dict expected_values
+            v2_dir = root / ".cache" / "documents_v2"
+            (v2_dir / "txt").mkdir(parents=True, exist_ok=True)
+            (v2_dir / "txt" / "ok.txt").write_text("Payload ok", encoding="utf-8")
+            (root / ".cache" / "outside.txt").write_text("outside", encoding="utf-8")
+            for bad_entry, needle in (
+                ({"rel_path": "../outside.txt", "format": "txt", "support_tier": "builtin", "status": "generated"}, "escapes"),
+                ({"rel_path": "txt/ok.txt", "format": "txt", "support_tier": "builtin", "status": "bogus_status"}, "invalid status"),
+                (
+                    {
+                        "rel_path": "txt/ok.txt",
+                        "format": "txt",
+                        "support_tier": "builtin",
+                        "status": "generated",
+                        "expected_counts_by_detector": {"pii.email": 1},
+                        "expected_values": ["not_a_dict"],
+                    },
+                    "must be an object",
+                ),
+            ):
+                (v2_dir / "manifest.jsonl").write_text(json.dumps(bad_entry) + "\n", encoding="utf-8")
+                errs = check_documents_v2(v2_dir)
+                self.assertTrue(any(needle in e for e in errs), msg=f"Expected {needle!r}, got {errs}")
+
+            # check_hosted_splits checks both source_id and host_source and rejects the_stack_smol
+            hosted_dir = root / ".cache" / "hosted_splits"
+            write_hosted_splits(valid_hosts, hosted_dir, holdout_per_detector=30, repo_root=root)
+            h_path = hosted_dir / "holdout" / "text.jsonl"
+            h_rows = [json.loads(l) for l in h_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+            h_rows[0]["source_id"] = "nerel"
+            h_rows[0]["host_source"] = "the_stack_smol"
+            h_path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in h_rows), encoding="utf-8")
+            errs_host = check_hosted_splits(hosted_dir, set(ALL_103_DETECTORS))
+            self.assertTrue(any("mismatched source_id" in e for e in errs_host), msg=errs_host)
+            self.assertTrue(any("the_stack_smol" in e for e in errs_host), msg=errs_host)
 
 
 if __name__ == "__main__":

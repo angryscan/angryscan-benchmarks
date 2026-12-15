@@ -220,7 +220,7 @@ class GeneratedValueV2:
 
 def is_luhn_valid(digits: str) -> bool:
     """Return True if digits pass the Luhn mod-10 checksum."""
-    if len(digits) < 2 or not digits.isdigit():
+    if len(digits) < 2 or not digits.isascii() or not digits.isdigit():
         return False
     return _luhn_check_digit(digits[:-1]) == digits[-1]
 

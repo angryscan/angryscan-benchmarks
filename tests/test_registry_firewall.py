@@ -321,34 +321,35 @@ class FirewallAndCliTests(unittest.TestCase):
                 encoding="utf-8",
             )
             orig_local_datasets = sys.modules["datasets"]
-            with mock.patch.object(sys, "path", [str(REPO_ROOT), *sys.path, str(fake_site)]):
-                res1 = fetch.load_hf_dataset_safe(
-                    "hivetrace/pii-bench",
-                    trust_remote_code=False,
-                    revision="main",
-                    cache_dir=Path(tmp) / "hf_cache",
-                )
-                res2 = fetch.load_hf_dataset_safe(
-                    "PiotrSty/code-search-net-mit",
-                    trust_remote_code=False,
-                    revision="main",
-                    cache_dir=Path(tmp) / "hf_cache",
-                )
-            self.assertEqual(res1, {"train": [{"id": "1"}]})
-            self.assertEqual(res2, {"train": [{"id": "1"}]})
-            self.assertIs(sys.modules["datasets"], orig_local_datasets)
-            # Second call reused cached HF module rather than re-importing it
-            self.assertIsNotNone(fetch._HF_DATASETS_CACHE)
-            cached_hf = fetch._HF_DATASETS_CACHE[1]["datasets"]
-            self.assertEqual(cached_hf.IMPORT_COUNT, 1)
-            self.assertEqual(len(cached_hf.CALLS), 2)
+            with mock.patch.object(fetch, "_HF_DATASETS_CACHE", None):
+                with mock.patch.object(sys, "path", [str(REPO_ROOT), str(fake_site), *sys.path]):
+                    res1 = fetch.load_hf_dataset_safe(
+                        "hivetrace/pii-bench",
+                        trust_remote_code=False,
+                        revision="main",
+                        cache_dir=Path(tmp) / "hf_cache",
+                    )
+                    res2 = fetch.load_hf_dataset_safe(
+                        "PiotrSty/code-search-net-mit",
+                        trust_remote_code=False,
+                        revision="main",
+                        cache_dir=Path(tmp) / "hf_cache",
+                    )
+                self.assertEqual(res1, {"train": [{"id": "1"}]})
+                self.assertEqual(res2, {"train": [{"id": "1"}]})
+                self.assertIs(sys.modules["datasets"], orig_local_datasets)
+                # Second call reused cached HF module rather than re-importing it
+                self.assertIsNotNone(fetch._HF_DATASETS_CACHE)
+                cached_hf = fetch._HF_DATASETS_CACHE[1]["datasets"]
+                self.assertEqual(cached_hf.IMPORT_COUNT, 1)
+                self.assertEqual(len(cached_hf.CALLS), 2)
 
             # When saved_modules is empty (standalone CLI script), HF datasets stays in sys.modules
             # so lazy imports on returned dataset and repeated calls both succeed cleanly.
             probe_code = (
                 "import sys\n"
+                f"sys.path.insert(0, {str(fake_site)!r})\n"
                 f"sys.path.insert(0, {str(REPO_ROOT / 'datasets')!r})\n"
-                f"sys.path.append({str(fake_site)!r})\n"
                 "import fetch\n"
                 "ds1 = fetch.load_hf_dataset_safe('ds_a', trust_remote_code=False)\n"
                 "assert ds1.check_lazy() == 'lazy_ok'\n"
@@ -925,6 +926,16 @@ class OffsetAndAdapterTests(unittest.TestCase):
             real_ctx = fetch.build_ru_ssl_context(None)
             self.assertEqual(real_ctx.verify_mode, ssl.CERT_REQUIRED)
             self.assertTrue(real_ctx.check_hostname)
+
+            # Whitespace ru_passport_url must raise SecurityPolicyError in both dry_run=True and dry_run=False
+            for dr in (True, False):
+                with self.assertRaises(fetch.SecurityPolicyError):
+                    fetch.fetch_source(
+                        "fns_opendata_ul",
+                        cache_dir=tmp_path / "cache",
+                        ru_passport_url="   ",
+                        dry_run=dr,
+                    )
 
             # Verify SSLCertVerificationError yields managed skip (never verify=False retry)
             with mock.patch("urllib.request.urlopen", side_effect=ssl.SSLCertVerificationError("missing RU CA")):

@@ -32,14 +32,21 @@ except ImportError:
 def _discover_default_host_sources(hosts_dir: Path, *, allow_restricted: bool) -> list[str]:
     if not hosts_dir.is_dir():
         return []
-    found: list[str] = []
-    allowed = set(ALLOWED_TIER_A_HOST_SOURCES)
+    found: set[str] = set()
+    roots: list[tuple[Path, set[str]]] = [
+        (hosts_dir, set(ALLOWED_TIER_A_HOST_SOURCES) | (set(ALLOWED_TIER_B_HOST_SOURCES) if allow_restricted else set())),
+        (hosts_dir / "tier_a", set(ALLOWED_TIER_A_HOST_SOURCES)),
+    ]
     if allow_restricted:
-        allowed |= set(ALLOWED_TIER_B_HOST_SOURCES)
-    for child in sorted(hosts_dir.iterdir()):
-        if child.is_dir() and child.name.lower() in allowed:
-            found.append(child.name.lower())
-    return found
+        roots.append((hosts_dir / "tier_b", set(ALLOWED_TIER_B_HOST_SOURCES)))
+
+    for root, allowed in roots:
+        if not root.is_dir():
+            continue
+        for child in sorted(root.iterdir()):
+            if child.is_dir() and child.name.lower() in allowed:
+                found.add(child.name.lower())
+    return sorted(found)
 
 
 def _lazy_import_documents_v2() -> Any | None:
@@ -47,7 +54,7 @@ def _lazy_import_documents_v2() -> Any | None:
         try:
             return importlib.import_module(mod_name)
         except ModuleNotFoundError as exc:
-            if exc.name in (mod_name, "gen_documents_v2"):
+            if exc.name in (mod_name, "generators", "gen_documents_v2"):
                 continue
             raise
     return None
@@ -86,12 +93,18 @@ def generate_all(
         }
 
     # mode == "v2": build .cache/hosted_splits/ (if hosts exist) and optional .cache/documents_v2/
-    resolved_hosts_dir = hosts_dir if hosts_dir is not None else (out_root / ".cache" / "tier_a")
+    resolved_hosts_dir = hosts_dir if hosts_dir is not None else (out_root / ".cache")
     resolved_hosted_out = hosted_out if hosted_out is not None else (out_root / ".cache" / "hosted_splits")
     resolved_docs_v2_out = documents_v2_out if documents_v2_out is not None else (out_root / ".cache" / "documents_v2")
 
     hosted_result: dict[str, Any]
-    if hosts_dir is None and not _discover_default_host_sources(resolved_hosts_dir, allow_restricted=allow_restricted):
+    effective_host_sources = host_sources
+    discovered_default: list[str] | None = None
+    if hosts_dir is None and host_sources is None:
+        discovered_default = _discover_default_host_sources(resolved_hosts_dir, allow_restricted=allow_restricted)
+        effective_host_sources = discovered_default
+
+    if hosts_dir is None and host_sources is None and not discovered_default:
         hosted_result = {"skipped": "no_hosts_found", "hosts_dir": str(resolved_hosts_dir)}
     else:
         hosted_result = write_hosted_splits(
@@ -100,7 +113,7 @@ def generate_all(
             seed=hosted_seed,
             holdout_per_detector=holdout_per_detector,
             allow_restricted=allow_restricted,
-            host_sources=host_sources,
+            host_sources=effective_host_sources,
             repo_root=out_root,
         )
 
@@ -132,7 +145,7 @@ def main() -> None:
     parser.add_argument("--noise-seed", type=int, default=20250202)
     parser.add_argument("--docs-seed", type=int, default=20250303)
     parser.add_argument("--docs-per-format", type=int, default=6)
-    parser.add_argument("--hosts-dir", type=Path, default=None, help="v2 hosts directory (default: <out>/.cache/tier_a)")
+    parser.add_argument("--hosts-dir", type=Path, default=None, help="v2 hosts directory (default: <out>/.cache)")
     parser.add_argument("--hosted-out", type=Path, default=None, help="v2 hosted splits output directory")
     parser.add_argument("--hosted-seed", type=int, default=20250404)
     parser.add_argument("--holdout-per-detector", type=int, default=DEFAULT_HOLDOUT_PER_DETECTOR)

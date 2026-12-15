@@ -989,6 +989,8 @@ def _fetch_validated_source(
     fetch_kind = source.get("fetch_kind", "http_download")
 
     if source_id in RU_OPENDATA_SOURCE_IDS:
+        if ru_passport_url is not None:
+            _validate_https_url(ru_passport_url, label="ru_passport_url")
         if dry_run:
             return fetch_ru_opendata_with_tls(
                 source,
