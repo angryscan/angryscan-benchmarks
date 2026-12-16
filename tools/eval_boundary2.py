@@ -75,7 +75,7 @@ STRUCTURED_TABLE_FORMATS: frozenset[str] = frozenset(
 )
 STRUCTURED_CONFIG_FORMATS: frozenset[str] = frozenset({"json", "jsonl", "yaml", "xml"})
 
-EXPECTED_19_BUILTIN_EXTRACTORS: frozenset[str] = frozenset(
+EXPECTED_18_BUILTIN_EXTRACTORS: frozenset[str] = frozenset(
     {
         "builtin.text",
         "builtin.csv",
@@ -88,7 +88,6 @@ EXPECTED_19_BUILTIN_EXTRACTORS: frozenset[str] = frozenset(
         "builtin.gzip",
         "builtin.zstd",
         "builtin.bzip2",
-        "builtin.ole2",
         "builtin.xlsx",
         "builtin.docx",
         "builtin.pptx",
@@ -167,6 +166,66 @@ def _touch_private_file(path: Path) -> None:
         os.chmod(path, 0o600)
     except OSError:
         pass
+
+
+def _normalize_skipped_by_reason(raw: Any) -> dict[str, int]:
+    """Normalize low-cardinality `skipped_by_reason` map from angryscan `--json` summary."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, int] = {}
+    for k, v in sorted(raw.items()):
+        if isinstance(k, str) and k:
+            try:
+                out[k] = int(v)
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+def _summarize_object_telemetry(telemetry_path: Path) -> dict[str, Any]:
+    """Aggregate low-cardinality object telemetry without retaining `source_uri` or `error_message`."""
+    total_objects = 0
+    total_bytes = 0
+    total_occurrences = 0
+    by_status: Counter[str] = Counter()
+    by_format: Counter[str] = Counter()
+    by_skip_reason: Counter[str] = Counter()
+    by_error_kind: Counter[str] = Counter()
+
+    if telemetry_path.is_file():
+        with telemetry_path.open("r", encoding="utf-8") as fh:
+            for raw_line in fh:
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                row = json.loads(stripped)
+                if not isinstance(row, dict):
+                    continue
+                total_objects += 1
+                total_bytes += _int_or(row, "total_bytes", 0)
+                total_occurrences += _int_or(row, "occurrence_count", 0)
+                status = row.get("status")
+                if isinstance(status, str) and status:
+                    by_status[status] += 1
+                fmt = row.get("format")
+                if isinstance(fmt, str) and fmt:
+                    by_format[fmt] += 1
+                skip_reason = row.get("skip_reason")
+                if isinstance(skip_reason, str) and skip_reason:
+                    by_skip_reason[skip_reason] += 1
+                error_kind = row.get("error_kind")
+                if isinstance(error_kind, str) and error_kind:
+                    by_error_kind[error_kind] += 1
+
+    return {
+        "total_objects": total_objects,
+        "total_bytes": total_bytes,
+        "total_occurrences": total_occurrences,
+        "by_status": dict(sorted(by_status.items())),
+        "by_format": dict(sorted(by_format.items())),
+        "by_skip_reason": dict(sorted(by_skip_reason.items())),
+        "by_error_kind": dict(sorted(by_error_kind.items())),
+    }
 
 
 def create_temp_workspace(ws_dir: Path) -> tuple[Path, Path]:
@@ -1639,6 +1698,8 @@ def _evaluate_synthetic_boundary2(
     max_diagnostic_items: int,
     bootstrap_b: int,
     seed: int,
+    object_telemetry: bool = False,
+    include_value_hmac: bool = False,
 ) -> dict[str, Any]:
     _check_synthetic_path_guard(manifest_path, label="--manifest")
     _check_synthetic_path_guard(documents_dir, label="--documents-dir")
@@ -1688,6 +1749,7 @@ def _evaluate_synthetic_boundary2(
     attempted_profiles: dict[str, Any] = {}
     det_x_fmt_profiles: dict[str, Any] = {}
     locator_profiles: dict[str, Any] = {}
+    telemetry_profiles: dict[str, Any] = {}
     scan_summaries: dict[str, Any] = {}
     misses: list[dict[str, Any]] = []
     reveal_check_report: dict[str, Any] = {"enabled": bool(check_reveal)}
@@ -1748,6 +1810,14 @@ def _evaluate_synthetic_boundary2(
                 stream_jsonl = tmp_dir / f"stream_{prof_name}.jsonl"
                 _touch_private_file(stream_jsonl)
 
+                telemetry_jsonl: Path | None = None
+                telemetry_flags: list[str] = []
+                if object_telemetry:
+                    telemetry_jsonl = tmp_dir / f"telemetry_{prof_name}.jsonl"
+                    _touch_private_file(telemetry_jsonl)
+                    telemetry_flags = ["--object-telemetry", str(telemetry_jsonl)]
+
+                hmac_flags = ["--include-value-hmac"] if include_value_hmac else []
                 target_args = [str(p) for p in scan_targets]
                 scan_cmd = [
                     str(angryscan_bin),
@@ -1762,6 +1832,8 @@ def _evaluate_synthetic_boundary2(
                     "-o",
                     str(stream_jsonl),
                     "--no-store",
+                    *telemetry_flags,
+                    *hmac_flags,
                     *target_args,
                     *pack_flags,
                     *pubkey_flags,
@@ -1770,7 +1842,17 @@ def _evaluate_synthetic_boundary2(
                 batch_res = _run_cli_checked(cli_runner, scan_cmd, context=f"angryscan scan ({prof_name})")
                 wall_ms = round((time.monotonic() - t0) * 1000.0, 2)
                 batch_summary = _parse_json_stdout(batch_res.stdout) or {}
-                scan_summaries[prof_name] = {**batch_summary, "wall_ms": wall_ms}
+                skipped_by_reason = _normalize_skipped_by_reason(batch_summary.get("skipped_by_reason"))
+                if telemetry_jsonl is not None:
+                    tel_summary = _summarize_object_telemetry(telemetry_jsonl)
+                    telemetry_profiles[prof_name] = tel_summary
+                    if not skipped_by_reason and tel_summary["by_skip_reason"]:
+                        skipped_by_reason = dict(tel_summary["by_skip_reason"])
+                scan_summaries[prof_name] = {
+                    **batch_summary,
+                    "skipped_by_reason": skipped_by_reason,
+                    "wall_ms": wall_ms,
+                }
 
                 stream_rows = _load_jsonl(stream_jsonl) if stream_jsonl.is_file() else []
                 loc_stats = _LocatorStats()
@@ -1898,9 +1980,31 @@ def _evaluate_synthetic_boundary2(
         }
     )
 
+    syn_diagnostics: dict[str, Any] = {
+        "attempted_only": attempted_profiles,
+        "detector_x_format": det_x_fmt_profiles,
+        "locator_summary": locator_profiles,
+        "canonical_record_baseline_status": canonical_record_baseline_status,
+        "scan_summaries": scan_summaries,
+        "not_generated_missing_tool": {
+            "total": len(missing_tool_entries),
+            "by_support_tier": {k: dict(sorted(v.items())) for k, v in sorted(missing_by_tier_fmt.items())},
+            "by_format": dict(sorted(missing_by_fmt.items())),
+        },
+        "coverage": {
+            "builtin_extractors_expected": len(BUILTIN_EXTRACTOR_IDS or EXPECTED_18_BUILTIN_EXTRACTORS),
+            "builtin_extractors_seen": builtin_extractors_seen,
+            "encodings_seen": encodings_seen,
+        },
+        "reveal_check": reveal_check_report,
+    }
+    if object_telemetry:
+        syn_diagnostics["object_telemetry"] = telemetry_profiles
+
     return {
         "boundary": "boundary_2",
         "tier": "synthetic",
+        "include_value_hmac": bool(include_value_hmac),
         "bootstrap_b": bootstrap_b,
         "seed": seed,
         **provenance,
@@ -1908,24 +2012,7 @@ def _evaluate_synthetic_boundary2(
             "metric": "end_to_end_recall",
             "profiles": headline_profiles,
         },
-        "diagnostics": {
-            "attempted_only": attempted_profiles,
-            "detector_x_format": det_x_fmt_profiles,
-            "locator_summary": locator_profiles,
-            "canonical_record_baseline_status": canonical_record_baseline_status,
-            "scan_summaries": scan_summaries,
-            "not_generated_missing_tool": {
-                "total": len(missing_tool_entries),
-                "by_support_tier": {k: dict(sorted(v.items())) for k, v in sorted(missing_by_tier_fmt.items())},
-                "by_format": dict(sorted(missing_by_fmt.items())),
-            },
-            "coverage": {
-                "builtin_extractors_expected": len(BUILTIN_EXTRACTOR_IDS or EXPECTED_19_BUILTIN_EXTRACTORS),
-                "builtin_extractors_seen": builtin_extractors_seen,
-                "encodings_seen": encodings_seen,
-            },
-            "reveal_check": reveal_check_report,
-        },
+        "diagnostics": syn_diagnostics,
         "misses": misses,
     }
 
@@ -1942,6 +2029,8 @@ def _evaluate_protected_external_boundary2(
     repo_root: Path,
     angryscan_root: Path,
     registry_path: Path,
+    object_telemetry: bool = False,
+    include_value_hmac: bool = False,
 ) -> dict[str, Any]:
     if not external_dir.exists():
         raise FileNotFoundError(f"External corpus path not found: {external_dir}")
@@ -1969,6 +2058,7 @@ def _evaluate_protected_external_boundary2(
     redactor = EphemeralHmacRedactor()
     profiles_out: dict[str, Any] = {}
     locator_profiles: dict[str, Any] = {}
+    telemetry_profiles: dict[str, Any] = {}
 
     tmp_dir_obj = tempfile.TemporaryDirectory(prefix="ads_eval_b2_prot_")
     tmp_dir = Path(tmp_dir_obj.name)
@@ -1989,6 +2079,14 @@ def _evaluate_protected_external_boundary2(
             stream_jsonl = tmp_dir / f"stream_{prof_name}.jsonl"
             _touch_private_file(stream_jsonl)
 
+            telemetry_jsonl: Path | None = None
+            telemetry_flags: list[str] = []
+            if object_telemetry:
+                telemetry_jsonl = tmp_dir / f"telemetry_{prof_name}.jsonl"
+                _touch_private_file(telemetry_jsonl)
+                telemetry_flags = ["--object-telemetry", str(telemetry_jsonl)]
+
+            hmac_flags = ["--include-value-hmac"] if include_value_hmac else []
             scan_cmd = [
                 str(angryscan_bin),
                 "--workspace",
@@ -2002,6 +2100,8 @@ def _evaluate_protected_external_boundary2(
                 "-o",
                 str(stream_jsonl),
                 "--no-store",
+                *telemetry_flags,
+                *hmac_flags,
                 str(external_dir),
                 *pack_flags,
                 *pubkey_flags,
@@ -2010,6 +2110,12 @@ def _evaluate_protected_external_boundary2(
             res = _run_cli_checked(cli_runner, scan_cmd, context=f"protected angryscan scan ({prof_name})")
             wall_secs = max(time.monotonic() - t0, 1e-9)
             summary = _parse_json_stdout(res.stdout) or {}
+            skipped_by_reason = _normalize_skipped_by_reason(summary.get("skipped_by_reason"))
+            if telemetry_jsonl is not None:
+                tel_summary = _summarize_object_telemetry(telemetry_jsonl)
+                telemetry_profiles[prof_name] = tel_summary
+                if not skipped_by_reason and tel_summary["by_skip_reason"]:
+                    skipped_by_reason = dict(tel_summary["by_skip_reason"])
 
             duration_ms = _float_or(summary, "duration_ms", wall_secs * 1000.0)
             duration_secs = max(duration_ms / 1000.0, 1e-9)
@@ -2018,6 +2124,8 @@ def _evaluate_protected_external_boundary2(
             det_counts: Counter[str] = Counter()
             fmt_counts: Counter[str] = Counter()
             anon_object_ids: set[str] = set()
+            value_hmac_rows_count = 0
+            distinct_value_hmacs: set[str] = set()
             total_findings = 0
 
             if stream_jsonl.is_file():
@@ -2033,6 +2141,10 @@ def _evaluate_protected_external_boundary2(
                         src_uri = str(row.get("source_uri") or "")
                         if src_uri:
                             anon_object_ids.add(f"anon_{redactor.hmac_span(src_uri.encode('utf-8'))[:16]}")
+                        vhmac = row.get("value_hmac")
+                        if isinstance(vhmac, str) and vhmac:
+                            value_hmac_rows_count += 1
+                            distinct_value_hmacs.add(vhmac)
                         det_key = str(row.get("detector_key") or "unknown")
                         fmt = str(row.get("format") or "unknown")
                         det_counts[det_key] += 1
@@ -2090,8 +2202,9 @@ def _evaluate_protected_external_boundary2(
                     "fp_per_canonical_utf8_mib": None,
                 }
 
-            profiles_out[prof_name] = {
+            prof_entry: dict[str, Any] = {
                 "include_raw_values": False,
+                "include_value_hmac": bool(include_value_hmac),
                 "no_store": True,
                 "scan_summary": {
                     "discovered_objects": discovered_objects,
@@ -2099,6 +2212,7 @@ def _evaluate_protected_external_boundary2(
                     "affected_objects": affected_objects,
                     "clean_objects": clean_objects,
                     "skipped_objects": skipped_objects,
+                    "skipped_by_reason": skipped_by_reason,
                     "errored_objects": errored_objects,
                     "parsed_objects": parsed_objects,
                     "parse_success_rate": parse_success_rate,
@@ -2111,6 +2225,10 @@ def _evaluate_protected_external_boundary2(
                 "findings_by_detector": dict(sorted(det_counts.items())),
                 "findings_by_format": dict(sorted(fmt_counts.items())),
             }
+            if include_value_hmac:
+                prof_entry["value_hmac_rows_count"] = value_hmac_rows_count
+                prof_entry["distinct_value_hmac_count"] = len(distinct_value_hmacs)
+            profiles_out[prof_name] = prof_entry
             locator_profiles[prof_name] = loc_stats.to_dict()
     finally:
         try:
@@ -2135,6 +2253,12 @@ def _evaluate_protected_external_boundary2(
         else ["parse", "speed", "skipped", "errored", "locator", "findings_density"]
     )
 
+    prot_diagnostics: dict[str, Any] = {
+        "locator_summary": locator_profiles,
+    }
+    if object_telemetry:
+        prot_diagnostics["object_telemetry"] = telemetry_profiles
+
     return {
         "boundary": "boundary_2",
         "tier": tier,
@@ -2143,6 +2267,7 @@ def _evaluate_protected_external_boundary2(
         "metrics_scope": metrics_scope,
         "protected_mode": True,
         "include_raw_values": False,
+        "include_value_hmac": bool(include_value_hmac),
         "no_store": True,
         "external_target_redacted": redactor.hmac_span(str(external_dir).encode("utf-8"))[:16],
         **provenance,
@@ -2150,9 +2275,7 @@ def _evaluate_protected_external_boundary2(
             "metric": "parse_and_operational_summary",
             "profiles": profiles_out,
         },
-        "diagnostics": {
-            "locator_summary": locator_profiles,
-        },
+        "diagnostics": prot_diagnostics,
         "misses": [],
     }
 
@@ -2179,6 +2302,8 @@ def evaluate_boundary2(
     max_diagnostic_items: int = 1000,
     bootstrap_b: int = DEFAULT_BOOTSTRAP_B,
     seed: int = DEFAULT_SEED,
+    object_telemetry: bool = False,
+    include_value_hmac: bool = False,
 ) -> dict[str, Any]:
     """Run Boundary 2 evaluation in `synthetic` or protected `tier_a`/`tier_c` mode."""
     if bootstrap_b < 1000:
@@ -2209,6 +2334,8 @@ def evaluate_boundary2(
             repo_root=repo_root,
             angryscan_root=angryscan_root,
             registry_path=registry_path,
+            object_telemetry=object_telemetry,
+            include_value_hmac=include_value_hmac,
         )
 
     if external_dir is not None:
@@ -2235,6 +2362,8 @@ def evaluate_boundary2(
         max_diagnostic_items=max_diagnostic_items,
         bootstrap_b=bootstrap_b,
         seed=seed,
+        object_telemetry=object_telemetry,
+        include_value_hmac=include_value_hmac,
     )
 
 
@@ -2388,6 +2517,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Explicitly request raw values (allowed only in synthetic mode; rejected on Tier A/C).",
     )
     parser.add_argument(
+        "--object-telemetry",
+        action="store_true",
+        help="Collect aggregated O(1)-RAM --object-telemetry inside 0700 temp dir (deleted in finally; zero source_uri in report).",
+    )
+    parser.add_argument(
+        "--include-value-hmac",
+        action="store_true",
+        help="Pass --include-value-hmac to angryscan scan (opt-in keyed HMAC without raw PII).",
+    )
+    parser.add_argument(
         "--bootstrap-b",
         type=int,
         default=DEFAULT_BOOTSTRAP_B,
@@ -2442,6 +2581,8 @@ def main(argv: list[str] | None = None) -> int:
             max_diagnostic_items=args.max_diagnostic_items,
             bootstrap_b=args.bootstrap_b,
             seed=args.seed,
+            object_telemetry=args.object_telemetry,
+            include_value_hmac=args.include_value_hmac,
         )
     except PrivacyPolicyError as exc:
         print(f"privacy error: {exc}", file=sys.stderr)

@@ -7,6 +7,7 @@ import argparse
 import ctypes
 import fnmatch
 import json
+import math
 import sys
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -69,6 +70,9 @@ ADS_PROFILE_HIGH_RECALL = 1
 ADS_PACK_SOURCE_BUILTIN = 0
 ADS_PACK_SOURCE_EXTERNAL = 1
 
+ADS_CANDIDATE_FLAG_PASSED_THRESHOLD = 1 << 0
+ADS_CANDIDATE_FLAG_SURVIVED_ARBITRATION = 1 << 1
+
 DEFAULT_SCRATCH_MAX_BYTES = 64 * 1024 * 1024  # 64 MiB
 DEFAULT_FALLBACK_CHUNK_BYTES = 256 * 1024
 DEFAULT_FALLBACK_OVERLAP_BYTES = 4096
@@ -103,6 +107,14 @@ REQUIRED_CAPI_SYMBOLS: tuple[str, ...] = (
     "ads_findings_get",
     "ads_findings_free",
     "ads_last_error_message",
+)
+
+CANDIDATE_CAPI_SYMBOLS: tuple[str, ...] = (
+    "ads_scan_text_candidates",
+    "ads_scan_record_candidates",
+    "ads_candidates_len",
+    "ads_candidates_get",
+    "ads_candidates_free",
 )
 
 
@@ -177,6 +189,28 @@ class AdsFindingViewT(ctypes.Structure):
         ("confidence_bp", ctypes.c_uint16),
         ("_reserved", ctypes.c_uint16),
     ]
+
+
+class AdsCandidateViewT(ctypes.Structure):
+    _fields_ = [
+        ("detector_id", ctypes.c_uint16),
+        ("severity", ctypes.c_uint16),
+        ("confidence_bp", ctypes.c_uint16),
+        ("_reserved0", ctypes.c_uint16),
+        ("field_index", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("validator_strength", ctypes.c_uint32),
+        ("candidate_flags", ctypes.c_uint32),
+        ("start", ctypes.c_size_t),
+        ("end", ctypes.c_size_t),
+        ("raw_logit", ctypes.c_double),
+    ]
+
+
+if ctypes.sizeof(ctypes.c_size_t) == 8:
+    assert ctypes.sizeof(AdsCandidateViewT) == 48, (
+        f"Expected 48 B AdsCandidateViewT on 64-bit, got {ctypes.sizeof(AdsCandidateViewT)}"
+    )
 
 
 def configure_capi_library(lib: Any) -> Any:
@@ -265,6 +299,40 @@ def configure_capi_library(lib: Any) -> Any:
     lib.ads_last_error_message.argtypes = [c_u8_p, ctypes.c_size_t, c_size_p]
     lib.ads_last_error_message.restype = ctypes.c_int32
 
+    if all(hasattr(lib, sym) for sym in CANDIDATE_CAPI_SYMBOLS):
+        lib.ads_scan_text_candidates.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            c_u8_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(AdsScanOptionsT),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        lib.ads_scan_text_candidates.restype = ctypes.c_int32
+
+        lib.ads_scan_record_candidates.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(AdsFieldT),
+            ctypes.c_size_t,
+            ctypes.POINTER(AdsScanOptionsT),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        lib.ads_scan_record_candidates.restype = ctypes.c_int32
+
+        lib.ads_candidates_len.argtypes = [ctypes.c_void_p]
+        lib.ads_candidates_len.restype = ctypes.c_size_t
+
+        lib.ads_candidates_get.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(AdsCandidateViewT),
+        ]
+        lib.ads_candidates_get.restype = ctypes.c_int32
+
+        lib.ads_candidates_free.argtypes = [ctypes.c_void_p]
+        lib.ads_candidates_free.restype = None
+
     return lib
 
 
@@ -283,7 +351,7 @@ class AngryscanResourceLimitError(AngryscanCapiError):
 
 @dataclass(frozen=True)
 class ScanFinding:
-    """Materialized finding returned by AngryscanCapi."""
+    """Materialized finding or diagnostic candidate returned by AngryscanCapi."""
 
     detector_key: str
     detector_id: int
@@ -294,6 +362,9 @@ class ScanFinding:
     severity: int
     flags: int
     validator_strength: int
+    raw_logit: float | None = None
+    passed_threshold: bool = True
+    survived_arbitration: bool = True
 
     @property
     def confidence(self) -> float:
@@ -458,6 +529,7 @@ class AngryscanCapi:
         self.fallback_chunk_bytes = fallback_chunk_bytes
         self.fallback_overlap_bytes = fallback_overlap_bytes
         self.chunk_fallback_count = 0
+        self.has_candidates_api = all(hasattr(self._lib, sym) for sym in CANDIDATE_CAPI_SYMBOLS)
 
         try:
             pubkeys = resolve_pubkey_files(pubkey_paths) if pubkey_paths else []
@@ -647,7 +719,50 @@ class AngryscanCapi:
         finally:
             self._lib.ads_findings_free(findings_ptr)
 
-    def _scan_text_once(self, text_bytes: bytes, profile_code: int) -> list[ScanFinding]:
+    def _extract_candidates(self, cands_ptr: ctypes.c_void_p) -> list[ScanFinding]:
+        if not cands_ptr:
+            return []
+        try:
+            count = int(self._lib.ads_candidates_len(cands_ptr))
+            out: list[ScanFinding] = []
+            view = AdsCandidateViewT()
+            for idx in range(count):
+                st = self._lib.ads_candidates_get(cands_ptr, idx, ctypes.byref(view))
+                self._check_status(st, f"ads_candidates_get({idx})")
+                det_id = int(view.detector_id)
+                det_key = self._id_to_key.get(det_id)
+                if det_key is None:
+                    det_key = self._read_detector_key(det_id)
+                    self._id_to_key[det_id] = det_key
+                f_idx = None if int(view.field_index) == ADS_FIELD_INDEX_NONE else int(view.field_index)
+                cflags = int(view.candidate_flags)
+                passed = bool(cflags & ADS_CANDIDATE_FLAG_PASSED_THRESHOLD)
+                survived = bool(cflags & ADS_CANDIDATE_FLAG_SURVIVED_ARBITRATION) and passed
+                raw_logit_f = float(view.raw_logit)
+                raw_logit = raw_logit_f if math.isfinite(raw_logit_f) else None
+                out.append(
+                    ScanFinding(
+                        detector_key=det_key,
+                        detector_id=det_id,
+                        field_index=f_idx,
+                        start=int(view.start),
+                        end=int(view.end),
+                        confidence_bp=int(view.confidence_bp),
+                        severity=int(view.severity),
+                        flags=int(view.flags),
+                        validator_strength=int(view.validator_strength),
+                        raw_logit=raw_logit,
+                        passed_threshold=passed,
+                        survived_arbitration=survived,
+                    )
+                )
+            return out
+        finally:
+            self._lib.ads_candidates_free(cands_ptr)
+
+    def _scan_text_once(
+        self, text_bytes: bytes, profile_code: int, *, candidates: bool = False
+    ) -> list[ScanFinding]:
         if self._closed or self._plan is None or self._scratch is None:
             raise RuntimeError("AngryscanCapi session is closed")
         holder: list[Any] = []
@@ -657,25 +772,31 @@ class AngryscanCapi:
             profile=profile_code,
             flags=0,
         )
-        out_findings = ctypes.c_void_p()
+        out_ptr = ctypes.c_void_p()
+        if candidates:
+            st = self._lib.ads_scan_text_candidates(
+                self._plan, self._scratch, ptr, length, ctypes.byref(opts), ctypes.byref(out_ptr)
+            )
+            if st != ADS_OK:
+                if out_ptr.value:
+                    self._lib.ads_candidates_free(out_ptr)
+                self._check_status(st, "ads_scan_text_candidates")
+            return self._extract_candidates(out_ptr)
         st = self._lib.ads_scan_text_ex(
-            self._plan,
-            self._scratch,
-            ptr,
-            length,
-            ctypes.byref(opts),
-            ctypes.byref(out_findings),
+            self._plan, self._scratch, ptr, length, ctypes.byref(opts), ctypes.byref(out_ptr)
         )
         if st != ADS_OK:
-            if out_findings.value:
-                self._lib.ads_findings_free(out_findings)
+            if out_ptr.value:
+                self._lib.ads_findings_free(out_ptr)
             self._check_status(st, "ads_scan_text_ex")
-        return self._extract_findings(out_findings)
+        return self._extract_findings(out_ptr)
 
     def _scan_record_once(
         self,
         fields: Sequence[tuple[bytes, bytes]],
         profile_code: int,
+        *,
+        candidates: bool = False,
     ) -> list[ScanFinding]:
         if self._closed or self._plan is None or self._scratch is None:
             raise RuntimeError("AngryscanCapi session is closed")
@@ -699,20 +820,24 @@ class AngryscanCapi:
             profile=profile_code,
             flags=0,
         )
-        out_findings = ctypes.c_void_p()
+        out_ptr = ctypes.c_void_p()
+        if candidates:
+            st = self._lib.ads_scan_record_candidates(
+                self._plan, self._scratch, fields_ptr, n_fields, ctypes.byref(opts), ctypes.byref(out_ptr)
+            )
+            if st != ADS_OK:
+                if out_ptr.value:
+                    self._lib.ads_candidates_free(out_ptr)
+                self._check_status(st, "ads_scan_record_candidates")
+            return self._extract_candidates(out_ptr)
         st = self._lib.ads_scan_record_ex(
-            self._plan,
-            self._scratch,
-            fields_ptr,
-            n_fields,
-            ctypes.byref(opts),
-            ctypes.byref(out_findings),
+            self._plan, self._scratch, fields_ptr, n_fields, ctypes.byref(opts), ctypes.byref(out_ptr)
         )
         if st != ADS_OK:
-            if out_findings.value:
-                self._lib.ads_findings_free(out_findings)
+            if out_ptr.value:
+                self._lib.ads_findings_free(out_ptr)
             self._check_status(st, "ads_scan_record_ex")
-        return self._extract_findings(out_findings)
+        return self._extract_findings(out_ptr)
 
     @staticmethod
     def _dedup_findings(findings: Iterable[ScanFinding]) -> list[ScanFinding]:
@@ -720,7 +845,15 @@ class AngryscanCapi:
         for f in findings:
             key = (f.detector_key, f.field_index, f.start, f.end)
             prev = best.get(key)
-            if prev is None or f.confidence_bp > prev.confidence_bp:
+            if prev is None or (
+                f.survived_arbitration,
+                f.passed_threshold,
+                f.confidence_bp,
+            ) > (
+                prev.survived_arbitration,
+                prev.passed_threshold,
+                prev.confidence_bp,
+            ):
                 best[key] = f
         return sorted(
             best.values(),
@@ -732,7 +865,9 @@ class AngryscanCapi:
             ),
         )
 
-    def _scan_text_chunked(self, text_bytes: bytes, profile_code: int) -> list[ScanFinding]:
+    def _scan_text_chunked(
+        self, text_bytes: bytes, profile_code: int, *, candidates: bool = False
+    ) -> list[ScanFinding]:
         min_chunk = 64
         chunk_bytes = max(min_chunk, min(self.fallback_chunk_bytes, max(min_chunk, len(text_bytes) // 2)))
         while True:
@@ -742,7 +877,7 @@ class AngryscanCapi:
             try:
                 for core_s, core_e, win_s, win_e in windows:
                     chunk = text_bytes[win_s:win_e]
-                    chunk_findings = self._scan_text_once(chunk, profile_code)
+                    chunk_findings = self._scan_text_once(chunk, profile_code, candidates=candidates)
                     for f in chunk_findings:
                         abs_s = win_s + f.start
                         abs_e = win_s + f.end
@@ -758,6 +893,9 @@ class AngryscanCapi:
                                     severity=f.severity,
                                     flags=f.flags,
                                     validator_strength=f.validator_strength,
+                                    raw_logit=f.raw_logit,
+                                    passed_threshold=f.passed_threshold,
+                                    survived_arbitration=f.survived_arbitration,
                                 )
                             )
                 return self._dedup_findings(collected)
@@ -772,6 +910,8 @@ class AngryscanCapi:
         name_b: bytes,
         val_b: bytes,
         profile_code: int,
+        *,
+        candidates: bool = False,
     ) -> list[ScanFinding]:
         min_chunk = 64
         chunk_bytes = max(min_chunk, min(self.fallback_chunk_bytes, max(min_chunk, len(val_b) // 2)))
@@ -781,7 +921,9 @@ class AngryscanCapi:
             collected: list[ScanFinding] = []
             try:
                 for core_s, core_e, win_s, win_e in windows:
-                    chunk_findings = self._scan_record_once([(name_b, val_b[win_s:win_e])], profile_code)
+                    chunk_findings = self._scan_record_once(
+                        [(name_b, val_b[win_s:win_e])], profile_code, candidates=candidates
+                    )
                     for f in chunk_findings:
                         abs_s = win_s + f.start
                         abs_e = win_s + f.end
@@ -797,6 +939,9 @@ class AngryscanCapi:
                                     severity=f.severity,
                                     flags=f.flags,
                                     validator_strength=f.validator_strength,
+                                    raw_logit=f.raw_logit,
+                                    passed_threshold=f.passed_threshold,
+                                    survived_arbitration=f.survived_arbitration,
                                 )
                             )
                 return self._dedup_findings(collected)
@@ -809,6 +954,8 @@ class AngryscanCapi:
         self,
         fields: Sequence[tuple[bytes, bytes]],
         profile_code: int,
+        *,
+        candidates: bool = False,
     ) -> list[ScanFinding]:
         collected: list[ScanFinding] = []
         n = len(fields)
@@ -818,7 +965,7 @@ class AngryscanCapi:
             end = min(n, idx + batch_size)
             batch = fields[idx:end]
             try:
-                res = self._scan_record_once(batch, profile_code)
+                res = self._scan_record_once(batch, profile_code, candidates=candidates)
                 for f in res:
                     mapped_idx = None if f.field_index is None else (idx + f.field_index)
                     collected.append(
@@ -832,6 +979,9 @@ class AngryscanCapi:
                             severity=f.severity,
                             flags=f.flags,
                             validator_strength=f.validator_strength,
+                            raw_logit=f.raw_logit,
+                            passed_threshold=f.passed_threshold,
+                            survived_arbitration=f.survived_arbitration,
                         )
                     )
                 idx = end
@@ -840,17 +990,19 @@ class AngryscanCapi:
                     batch_size = max(1, batch_size // 2)
                 else:
                     name_b, val_b = fields[idx]
-                    collected.extend(self._scan_single_field_chunked(idx, name_b, val_b, profile_code))
+                    collected.extend(
+                        self._scan_single_field_chunked(idx, name_b, val_b, profile_code, candidates=candidates)
+                    )
                     idx += 1
         return self._dedup_findings(collected)
 
     def scan_text(self, text_bytes: bytes, profile_code: int) -> list[ScanFinding]:
         """Scan UTF-8 bytes in `profile_code`, falling back to overlapping chunking on resource limit."""
         try:
-            return self._scan_text_once(text_bytes, profile_code)
+            return self._scan_text_once(text_bytes, profile_code, candidates=False)
         except AngryscanResourceLimitError:
             self.chunk_fallback_count += 1
-            return self._scan_text_chunked(text_bytes, profile_code)
+            return self._scan_text_chunked(text_bytes, profile_code, candidates=False)
 
     def scan_record(
         self,
@@ -859,10 +1011,34 @@ class AngryscanCapi:
     ) -> list[ScanFinding]:
         """Scan record `(name_bytes, value_bytes)` fields, with chunking fallback on resource limit."""
         try:
-            return self._scan_record_once(fields, profile_code)
+            return self._scan_record_once(fields, profile_code, candidates=False)
         except AngryscanResourceLimitError:
             self.chunk_fallback_count += 1
-            return self._scan_record_chunked(fields, profile_code)
+            return self._scan_record_chunked(fields, profile_code, candidates=False)
+
+    def scan_text_candidates(self, text_bytes: bytes, profile_code: int) -> list[ScanFinding]:
+        """Scan UTF-8 bytes via `ads_scan_text_candidates` (falling back to `scan_text` if absent)."""
+        if not self.has_candidates_api:
+            return self.scan_text(text_bytes, profile_code)
+        try:
+            return self._scan_text_once(text_bytes, profile_code, candidates=True)
+        except AngryscanResourceLimitError:
+            self.chunk_fallback_count += 1
+            return self._scan_text_chunked(text_bytes, profile_code, candidates=True)
+
+    def scan_record_candidates(
+        self,
+        fields: Sequence[tuple[bytes, bytes]],
+        profile_code: int,
+    ) -> list[ScanFinding]:
+        """Scan record fields via `ads_scan_record_candidates` (falling back to `scan_record` if absent)."""
+        if not self.has_candidates_api:
+            return self.scan_record(fields, profile_code)
+        try:
+            return self._scan_record_once(fields, profile_code, candidates=True)
+        except AngryscanResourceLimitError:
+            self.chunk_fallback_count += 1
+            return self._scan_record_chunked(fields, profile_code, candidates=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1343,10 +1519,11 @@ def load_boundary1_records(
     return records
 
 
-def _extract_tags_metadata(rec: dict[str, Any]) -> tuple[str | None, str | None, str | None]:
+def _extract_tags_metadata(rec: dict[str, Any]) -> tuple[str | None, str | None, str | None, str | None]:
     ctx_level = rec.get("context_level")
     surface = rec.get("surface")
     ctx_group = rec.get("context_group")
+    sub_stratum = rec.get("sub_stratum")
     for tag in rec.get("tags") or []:
         t = str(tag)
         if ctx_level is None and t.startswith("ctx:"):
@@ -1355,10 +1532,16 @@ def _extract_tags_metadata(rec: dict[str, Any]) -> tuple[str | None, str | None,
             surface = t
         elif ctx_group is None and t.startswith("group:"):
             ctx_group = t[len("group:") :]
+        elif sub_stratum is None and t.startswith("sub_stratum:"):
+            sub_stratum = t[len("sub_stratum:") :]
+    surface_s = str(surface) if surface else None
+    if sub_stratum is None and surface_s == "surface:nbsp_linebreak":
+        sub_stratum = "nbsp_separator"
     return (
         str(ctx_level) if ctx_level else None,
-        str(surface) if surface else None,
+        surface_s,
         str(ctx_group) if ctx_group else None,
+        str(sub_stratum) if sub_stratum else None,
     )
 
 
@@ -1668,6 +1851,11 @@ class _EvalAccumulator:
             lambda: {prof: {"exact": _SliceBucket(), "overlap": _SliceBucket()} for prof, _ in PROFILES}
         )
     )
+    sub_stratum_buckets: dict[str, dict[str, dict[str, _SliceBucket]]] = field(
+        default_factory=lambda: defaultdict(
+            lambda: {prof: {"exact": _SliceBucket(), "overlap": _SliceBucket()} for prof, _ in PROFILES}
+        )
+    )
     source_buckets: dict[str, dict[str, dict[str, _SliceBucket]]] = field(
         default_factory=lambda: defaultdict(
             lambda: {prof: {"exact": _SliceBucket(), "overlap": _SliceBucket()} for prof, _ in PROFILES}
@@ -1683,6 +1871,83 @@ class _EvalAccumulator:
     misses: list[dict[str, Any]] = field(default_factory=list)
     b_hr_counts: dict[str, int] = field(default_factory=lambda: defaultdict(int))
     excluded_invalid_spans_count: int = 0
+
+
+def _match_non_surviving_candidates(
+    non_surviving: Sequence[ScanFinding],
+    gold_spans: Sequence[GoldSpan],
+    *,
+    medium: str,
+    claimed_exact_golds: set[int],
+    claimed_overlap_golds: set[int],
+    schema_scope: Sequence[str],
+    schema_scope_mode: str,
+    out_of_schema_candidates_cfg: Sequence[str],
+    label_scope_detectors: dict[str, frozenset[str]] | None = None,
+) -> tuple[dict[int, int], dict[int, int], set[int]]:
+    """Match non-surviving/sub-threshold candidates 1:1 against unmatched gold spans."""
+    active_detectors_in_doc = frozenset(
+        g.detector_key for g in gold_spans if g.is_evaluable and g.detector_key
+    )
+    exact_pairs: list[tuple[tuple[int, float, int, int, int], int, int]] = []
+    overlap_pairs: list[tuple[tuple[float, int, float, int, int], int, int]] = []
+
+    for c_idx, cand in enumerate(non_surviving):
+        sub_pref = 1 if not cand.passed_threshold else 0
+        logit_val = cand.raw_logit if (cand.raw_logit is not None and math.isfinite(cand.raw_logit)) else float("-inf")
+        for g_idx, gold in enumerate(gold_spans):
+            if not gold.is_evaluable:
+                continue
+            if medium == "record" and cand.field_index != gold.field_index:
+                continue
+            if cand.detector_key not in gold.compatible_detectors:
+                continue
+            if g_idx not in claimed_exact_golds and cand.start == gold.start and cand.end == gold.end:
+                exact_pairs.append(((sub_pref, logit_val, cand.confidence_bp, -c_idx, -g_idx), c_idx, g_idx))
+            if g_idx not in claimed_overlap_golds:
+                iou = span_iou(cand.start, cand.end, gold.start, gold.end)
+                if iou >= 0.5:
+                    overlap_pairs.append(((round(iou, 12), sub_pref, logit_val, -c_idx, -g_idx), c_idx, g_idx))
+
+    exact_pairs.sort(key=lambda item: item[0], reverse=True)
+    exact_to_gold: dict[int, int] = {}
+    used_exact_g = set(claimed_exact_golds)
+    for _, c_idx, g_idx in exact_pairs:
+        if c_idx not in exact_to_gold and g_idx not in used_exact_g:
+            exact_to_gold[c_idx] = g_idx
+            used_exact_g.add(g_idx)
+
+    overlap_pairs.sort(key=lambda item: item[0], reverse=True)
+    overlap_to_gold: dict[int, int] = {}
+    used_ov_g = set(claimed_overlap_golds)
+    for _, c_idx, g_idx in overlap_pairs:
+        if c_idx not in overlap_to_gold and g_idx not in used_ov_g:
+            overlap_to_gold[c_idx] = g_idx
+            used_ov_g.add(g_idx)
+
+    oos_indices: set[int] = set()
+    for c_idx, cand in enumerate(non_surviving):
+        if c_idx in exact_to_gold or c_idx in overlap_to_gold:
+            continue
+        overlaps_any = any(
+            (medium != "record" or cand.field_index == g.field_index)
+            and cand.start < g.end
+            and g.start < cand.end
+            for g in gold_spans
+        )
+        if overlaps_any:
+            continue
+        if not is_detector_in_schema_scope(
+            cand.detector_key,
+            schema_scope=schema_scope,
+            schema_scope_mode=schema_scope_mode,
+            out_of_schema_candidates=out_of_schema_candidates_cfg,
+            injected_detectors=active_detectors_in_doc,
+            label_scope_detectors=label_scope_detectors,
+        ):
+            oos_indices.add(c_idx)
+
+    return exact_to_gold, overlap_to_gold, oos_indices
 
 
 def _evaluate_single_document(
@@ -1726,18 +1991,31 @@ def _evaluate_single_document(
     doc_bytes = (
         len(text_bytes) if medium == "text" else sum(len(n) + len(v) for n, v in fields_bytes)
     )
-    ctx_level, surface, ctx_group = _extract_tags_metadata(rec)
+    ctx_level, surface, ctx_group, sub_stratum = _extract_tags_metadata(rec)
     scope_labels = _scope_detectors_for_source(source_id, eff_label_groups)
 
     profile_findings: dict[str, list[ScanFinding]] = {}
+    profile_non_surviving: dict[str, list[ScanFinding]] = {}
     profile_results: dict[str, dict[str, SliceEvalResult]] = {}
+    use_candidates = score_fh is not None and engine.has_candidates_api
     for prof_name, prof_code in PROFILES:
-        findings = (
-            engine.scan_text(text_bytes, prof_code)
-            if medium == "text"
-            else engine.scan_record(fields_bytes, prof_code)
-        )
+        if use_candidates:
+            all_cands = (
+                engine.scan_text_candidates(text_bytes, prof_code)
+                if medium == "text"
+                else engine.scan_record_candidates(fields_bytes, prof_code)
+            )
+            findings = [c for c in all_cands if c.passed_threshold and c.survived_arbitration]
+            non_surviving = [c for c in all_cands if not (c.passed_threshold and c.survived_arbitration)]
+        else:
+            findings = (
+                engine.scan_text(text_bytes, prof_code)
+                if medium == "text"
+                else engine.scan_record(fields_bytes, prof_code)
+            )
+            non_surviving = []
         profile_findings[prof_name] = findings
+        profile_non_surviving[prof_name] = non_surviving
         profile_results[prof_name] = {
             slice_name: match_predictions_to_gold(
                 findings,
@@ -1767,6 +2045,8 @@ def _evaluate_single_document(
                 target_buckets.append(acc.ctx_group_buckets[ctx_group][prof_name][slice_name])
             if surface:
                 target_buckets.append(acc.surface_buckets[surface][prof_name][slice_name])
+            if sub_stratum:
+                target_buckets.append(acc.sub_stratum_buckets[sub_stratum][prof_name][slice_name])
             target_buckets.append(acc.source_buckets[source_id][prof_name][slice_name])
 
             for p_idx, g_idx in res.pred_to_gold.items():
@@ -1898,7 +2178,7 @@ def _evaluate_single_document(
             if is_b_hr:
                 acc.b_hr_counts[f"{f.detector_key}|{medium}"] += 1
             if score_fh is not None:
-                score_rec = {
+                score_rec: dict[str, Any] = {
                     "provenance_tier": tier,
                     "eval_only": rec_eval_only,
                     "split": split_val,
@@ -1908,6 +2188,9 @@ def _evaluate_single_document(
                     "is_tp": is_tp_exact,
                     "confidence": f.confidence,
                     "confidence_bp": f.confidence_bp,
+                    "raw_logit": f.raw_logit,
+                    "passed_threshold": f.passed_threshold,
+                    "survived_arbitration": f.survived_arbitration,
                     "is_tp_exact": is_tp_exact,
                     "is_tp_overlap": is_tp_overlap,
                     "is_b_hr": is_b_hr,
@@ -1918,6 +2201,51 @@ def _evaluate_single_document(
                     "field_index": f.field_index,
                 }
                 score_fh.write(json.dumps(score_rec, ensure_ascii=False) + "\n")
+
+        non_surviving = profile_non_surviving.get(prof_name, [])
+        if score_fh is not None and non_surviving:
+            ns_exact, ns_overlap, ns_oos = _match_non_surviving_candidates(
+                non_surviving,
+                gold_spans,
+                medium=medium,
+                claimed_exact_golds=set(exact_res.gold_to_pred.keys()),
+                claimed_overlap_golds=set(overlap_res.gold_to_pred.keys()),
+                schema_scope=schema_scope,
+                schema_scope_mode=schema_scope_mode,
+                out_of_schema_candidates_cfg=oos_cfg,
+                label_scope_detectors=scope_labels,
+            )
+            for c_idx, cand in enumerate(non_surviving):
+                if c_idx in ns_oos:
+                    continue
+                matched_g_idx = ns_exact.get(c_idx)
+                is_tp_exact = matched_g_idx is not None
+                is_tp_overlap = c_idx in ns_overlap
+                cand_rec: dict[str, Any] = {
+                    "provenance_tier": tier,
+                    "eval_only": rec_eval_only,
+                    "split": split_val,
+                    "profile": prof_name,
+                    "medium": medium,
+                    "detector_key": cand.detector_key,
+                    "is_tp": is_tp_exact,
+                    "confidence": cand.confidence,
+                    "confidence_bp": cand.confidence_bp,
+                    "raw_logit": cand.raw_logit,
+                    "passed_threshold": cand.passed_threshold,
+                    "survived_arbitration": cand.survived_arbitration,
+                    "is_tp_exact": is_tp_exact,
+                    "is_tp_overlap": is_tp_overlap,
+                    "is_b_hr": False,
+                    "doc_id": doc_id,
+                    "case_id": doc_id,
+                    "start": cand.start,
+                    "end": cand.end,
+                    "field_index": cand.field_index,
+                }
+                if matched_g_idx is not None:
+                    cand_rec["gold_span_id"] = f"{doc_id}:{matched_g_idx}"
+                score_fh.write(json.dumps(cand_rec, ensure_ascii=False) + "\n")
 
     return tier, rec_eval_only, split_val, source_id, source_group_id, multi_span_doc
 
@@ -2157,6 +2485,9 @@ def evaluate_boundary1(
             "by_surface": _summarize_strata_map(
                 acc.surface_buckets, is_clustered=is_clustered, bootstrap_b=bootstrap_b, seed=seed
             ),
+            "by_sub_stratum": _summarize_strata_map(
+                acc.sub_stratum_buckets, is_clustered=is_clustered, bootstrap_b=bootstrap_b, seed=seed
+            ),
             "by_source": _summarize_strata_map(
                 acc.source_buckets, is_clustered=is_clustered, bootstrap_b=bootstrap_b, seed=seed
             ),
@@ -2211,12 +2542,18 @@ def format_text_report(report: dict[str, Any]) -> str:
             f"CleanDocFPRate={nz['clean_doc_fp_rate']}"
         )
     diag = report["diagnostics"]
+    sub_parts = []
+    for sub_key, sub_prof in sorted((diag.get("by_sub_stratum") or {}).items()):
+        bal_sub = sub_prof.get("balanced", {}).get("exact", {}).get("micro")
+        if isinstance(bal_sub, dict):
+            sub_parts.append(f"{sub_key}:R={bal_sub.get('recall', 0.0):.4f}(n={bal_sub.get('support', 0)})")
+    sub_suffix = f", sub_stratum=[{'; '.join(sub_parts)}]" if sub_parts else ""
     lines.append(
         f"Diagnostics: artifact_invalid_excluded={diag['artifact_valid_only']['excluded_invalid_spans_count']}, "
         f"out_of_schema={diag['out_of_schema_candidates']['total_count']}, "
         f"suppressed_by_oos={diag['suppressed_by_out_of_schema']['total_count']}, "
         f"B_hr={diag['b_hr_summary']['total_count']}, "
-        f"chunk_fallbacks={diag['chunk_fallback_events']}"
+        f"chunk_fallbacks={diag['chunk_fallback_events']}{sub_suffix}"
     )
     return "\n".join(lines)
 

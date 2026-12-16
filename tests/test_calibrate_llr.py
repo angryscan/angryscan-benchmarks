@@ -596,6 +596,71 @@ class CalibrateLlrYamlAndDeltaPriorTests(unittest.TestCase):
         self.assertAlmostEqual(st_fp_hr["delta_prior"], exp_dp_hr, places=5)
         self.assertTrue(st_fp_hr["non_score_fn"])  # HighRecall: FN=1 > 0
 
+    def test_subthreshold_filtering_and_sub_fn_logits_delta_prior_with_fallbacks(self) -> None:
+        bal_thr = 0.72
+        hr_thr = 0.38
+        thresholds = {"test.det": (bal_thr, hr_thr)}
+
+        rep = _make_b1_report(
+            splits_evaluated=["dev"],
+            by_dpm={
+                "test.det": {
+                    "balanced": {"text": {"exact": {"tp": 2, "fp": 0, "fn": 4}}},
+                    "high_recall": {"text": {"exact": {"tp": 2, "fp": 0, "fn": 3}}},
+                }
+            },
+        )
+        scores = [
+            # Active detections (passed_threshold=True, survived_arbitration=True)
+            {**_make_score(detector_key="test.det", profile="balanced", medium="text", is_tp=True, confidence=0.85), "raw_logit": 1.73, "passed_threshold": True, "survived_arbitration": True},
+            {**_make_score(detector_key="test.det", profile="balanced", medium="text", is_tp=True, confidence=0.90), "raw_logit": 2.20, "passed_threshold": True, "survived_arbitration": True},
+            {**_make_score(detector_key="test.det", profile="high_recall", medium="text", is_tp=True, confidence=0.85), "raw_logit": 1.73, "passed_threshold": True, "survived_arbitration": True},
+            {**_make_score(detector_key="test.det", profile="high_recall", medium="text", is_tp=True, confidence=0.90), "raw_logit": 2.20, "passed_threshold": True, "survived_arbitration": True},
+            # Arbitration-suppressed candidate (passed_threshold=True, survived_arbitration=False) MUST be excluded from TP/FP/ECE/Brier and sub_fn_logits!
+            {**_make_score(detector_key="test.det", profile="balanced", medium="text", is_tp=False, confidence=0.88), "raw_logit": 2.0, "passed_threshold": True, "survived_arbitration": False},
+            # Sub-threshold non-gold (passed_threshold=False, is_tp=False) MUST be excluded from TP/FP/ECE/Brier and sub_fn_logits!
+            {**_make_score(detector_key="test.det", profile="balanced", medium="text", is_tp=False, confidence=0.20), "raw_logit": -1.39, "passed_threshold": False, "survived_arbitration": False},
+            # Sub-threshold valid TPs in Balanced (logits: -0.60, -0.30, -0.10 -> median = -0.30, len=3)
+            {**_make_score(detector_key="test.det", profile="balanced", medium="text", is_tp=True, confidence=0.35), "raw_logit": -0.60, "passed_threshold": False, "survived_arbitration": False},
+            {**_make_score(detector_key="test.det", profile="balanced", medium="text", is_tp=True, confidence=0.43), "raw_logit": -0.30, "passed_threshold": False, "survived_arbitration": False},
+            {**_make_score(detector_key="test.det", profile="balanced", medium="text", is_tp=True, confidence=0.48), "raw_logit": -0.10, "passed_threshold": False, "survived_arbitration": False},
+            # Sub-threshold row with non-finite/None raw_logit MUST be ignored in sub_fn_logits
+            {**_make_score(detector_key="test.det", profile="balanced", medium="text", is_tp=True, confidence=0.40), "raw_logit": None, "passed_threshold": False, "survived_arbitration": False},
+            # Sub-threshold valid TPs in HighRecall (logits: -1.40, -1.00, -0.80 -> median = -1.00, len=3)
+            {**_make_score(detector_key="test.det", profile="high_recall", medium="text", is_tp=True, confidence=0.20), "raw_logit": -1.40, "passed_threshold": False, "survived_arbitration": False},
+            {**_make_score(detector_key="test.det", profile="high_recall", medium="text", is_tp=True, confidence=0.27), "raw_logit": -1.00, "passed_threshold": False, "survived_arbitration": False},
+            {**_make_score(detector_key="test.det", profile="high_recall", medium="text", is_tp=True, confidence=0.31), "raw_logit": -0.80, "passed_threshold": False, "survived_arbitration": False},
+        ]
+        res = calibrate_llr.analyze_calibration(
+            scores=scores,
+            report=rep,
+            detector_thresholds=thresholds,
+        )
+        # Only the 4 active detections enter ECE/Brier/scores_count (never sub-threshold or arbitration-suppressed)
+        self.assertEqual(res["scores_count"], 4)
+        self.assertEqual(res["raw_scores_count"], len(scores))
+        st_bal = res["per_detector"]["test.det"]["by_profile_medium"]["balanced"]["text"]
+        st_hr = res["per_detector"]["test.det"]["by_profile_medium"]["high_recall"]["text"]
+
+        self.assertEqual(st_bal["scores_count"], 2)
+        self.assertEqual(st_bal["sub_fn_count"], 3)
+        exp_dp_bal = round(min(max(math.log(bal_thr / (1.0 - bal_thr)) - (-0.30) + 0.15, 0.0), calibrate_llr.DELTA_PRIOR_MAX), 6)
+        self.assertAlmostEqual(st_bal["delta_prior"], exp_dp_bal, places=5)
+        self.assertTrue(st_bal["non_score_fn"])  # FN=4 > len(sub_fn_logits)=3
+
+        self.assertEqual(st_hr["scores_count"], 2)
+        self.assertEqual(st_hr["sub_fn_count"], 3)
+        exp_dp_hr = round(min(max(math.log(hr_thr / (1.0 - hr_thr)) - (-1.00) + 0.15, 0.0), calibrate_llr.DELTA_PRIOR_MAX), 6)
+        self.assertAlmostEqual(st_hr["delta_prior"], exp_dp_hr, places=5)
+        self.assertFalse(st_hr["non_score_fn"])  # FN=3 <= len(sub_fn_logits)=3
+
+        # Firewall still rejects eval_only=True on sub-threshold rows
+        bad_scores = list(scores) + [
+            {**_make_score(detector_key="test.det", profile="balanced", medium="text", is_tp=True, eval_only=True), "raw_logit": -0.5, "passed_threshold": False, "survived_arbitration": False}
+        ]
+        with self.assertRaises(ValueError):
+            calibrate_llr.analyze_calibration(scores=bad_scores, report=rep, detector_thresholds=thresholds)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -36,7 +36,7 @@ if str(REPO_ROOT) not in sys.path:
 
 try:
     from ._synth import ALL_103_DETECTORS
-    from ._synth_v2 import SURFACE_STRATA, gen_value_with_meta_v2
+    from ._synth_v2 import SURFACE_STRATA, gen_value_with_meta_v2, split_password_combo
     from .check_splits import (
         _MINHASH_LSH_BANDS,
         _MINHASH_LSH_ROWS,
@@ -48,7 +48,7 @@ try:
     )
 except ImportError:
     from _synth import ALL_103_DETECTORS
-    from _synth_v2 import SURFACE_STRATA, gen_value_with_meta_v2
+    from _synth_v2 import SURFACE_STRATA, gen_value_with_meta_v2, split_password_combo
     from check_splits import (
         _MINHASH_LSH_BANDS,
         _MINHASH_LSH_ROWS,
@@ -1104,6 +1104,44 @@ def _format_injected_fragment(
     return frag, len(prefix), len(prefix) + len(val)
 
 
+def _build_injected_spans(
+    *,
+    detector_key: str,
+    val: str,
+    c_start: int,
+    c_end: int,
+    offsets: list[int],
+    field_index: int | None = None,
+) -> list[dict[str, Any]]:
+    """Build injected span(s), expanding `auth.password_combo` into `(pii.email, auth.password_combo)`."""
+    if detector_key == "auth.password_combo":
+        email_part, pass_part = split_password_combo(val)
+        email_c_end = c_start + len(email_part)
+        pass_c_start = email_c_end + 1
+        raw_items = [
+            ("pii.email", email_part, c_start, email_c_end),
+            ("auth.password_combo", pass_part, pass_c_start, c_end),
+        ]
+    else:
+        raw_items = [(detector_key, val, c_start, c_end)]
+
+    out: list[dict[str, Any]] = []
+    for dk, span_val, cs, ce in raw_items:
+        sp: dict[str, Any] = {
+            "detector_key": dk,
+            "label": dk,
+            "value": span_val,
+            "start": offsets[cs],
+            "end": offsets[ce],
+            "origin": "injected",
+            "artifact_valid": True,
+        }
+        if field_index is not None:
+            sp["field_index"] = field_index
+        out.append(sp)
+    return out
+
+
 def _inject_text_case(
     rng: random.Random,
     seg: HostSegment,
@@ -1135,7 +1173,6 @@ def _inject_text_case(
     block_b_end = offsets[ins_pos + len(inserted_block)]
     inj_c_start = ins_pos + len(left_sep) + frag_val_s
     inj_c_end = ins_pos + len(left_sep) + frag_val_e
-    inj_b_start, inj_b_end = offsets[inj_c_start], offsets[inj_c_end]
 
     spans: list[dict[str, Any]] = []
     shift = len(inserted_block)
@@ -1155,16 +1192,14 @@ def _inject_text_case(
             }
         )
 
-    spans.append(
-        {
-            "detector_key": detector_key,
-            "label": detector_key,
-            "value": val,
-            "start": inj_b_start,
-            "end": inj_b_end,
-            "origin": "injected",
-            "artifact_valid": True,
-        }
+    spans.extend(
+        _build_injected_spans(
+            detector_key=detector_key,
+            val=val,
+            c_start=inj_c_start,
+            c_end=inj_c_end,
+            offsets=offsets,
+        )
     )
     spans.sort(key=lambda sp: (sp["start"], sp["end"], sp["origin"]))
 
@@ -1206,6 +1241,8 @@ def _inject_text_case(
     }
     if ctx_group:
         rec["context_group"] = ctx_group
+    if val_meta.sub_stratum is not None:
+        rec["sub_stratum"] = val_meta.sub_stratum
     return rec
 
 
@@ -1261,17 +1298,15 @@ def _inject_record_case(
                 "artifact_valid": gsp.artifact_valid,
             }
         )
-    spans.append(
-        {
-            "detector_key": detector_key,
-            "label": detector_key,
-            "value": val,
-            "field_index": target_idx,
-            "start": cell_offsets[c_s],
-            "end": cell_offsets[c_e],
-            "origin": "injected",
-            "artifact_valid": True,
-        }
+    spans.extend(
+        _build_injected_spans(
+            detector_key=detector_key,
+            val=val,
+            c_start=c_s,
+            c_end=c_e,
+            offsets=cell_offsets,
+            field_index=target_idx,
+        )
     )
     spans.sort(key=lambda sp: (sp["field_index"], sp["start"], sp["end"], sp["origin"]))
 
@@ -1313,6 +1348,8 @@ def _inject_record_case(
     }
     if ctx_group:
         rec["context_group"] = ctx_group
+    if val_meta.sub_stratum is not None:
+        rec["sub_stratum"] = val_meta.sub_stratum
     return rec
 
 
