@@ -281,15 +281,38 @@ class HostedInjectionGeneratorTests(unittest.TestCase):
                     self.assertEqual(r["schema_scope_mode"], "all")
                     saw_nerel_all_scope = True
 
-                inj_count = 0
+                inj_spans = [sp for sp in r["expected"] if sp["origin"] == "injected"]
                 for sp in r["expected"]:
                     self.assertIn(sp["origin"], ("injected", "host_gold"))
-                    if sp["origin"] == "injected":
-                        inj_count += 1
-                    else:
+                    if sp["origin"] != "injected":
                         saw_host_gold = True
                         self.assertNotEqual(sp["label"].upper(), "NO_MASK")
-                self.assertEqual(inj_count, 1)
+                if r["injected_detector"] == "auth.password_combo":
+                    self.assertEqual(len(inj_spans), 2)
+                    self.assertEqual([sp["detector_key"] for sp in inj_spans], ["pii.email", "auth.password_combo"])
+                    email_sp, pass_sp = inj_spans
+                    if r["medium"] == "text":
+                        raw_b = r["text"].encode("utf-8")
+                    else:
+                        f_idx = email_sp["field_index"]
+                        self.assertEqual(pass_sp["field_index"], f_idx)
+                        raw_b = r["fields"][f_idx]["value"].encode("utf-8")
+                    self.assertEqual(raw_b[email_sp["start"] : email_sp["end"]].decode("utf-8"), email_sp["value"])
+                    self.assertEqual(raw_b[pass_sp["start"] : pass_sp["end"]].decode("utf-8"), pass_sp["value"])
+                    sep_ch = raw_b[email_sp["end"] : pass_sp["start"]].decode("utf-8")
+                    if r["surface"] == "surface:real_formats":
+                        self.assertEqual(sep_ch, ";")
+                        self.assertTrue(email_sp["value"].endswith("@synth.example.org"))
+                    else:
+                        self.assertEqual(sep_ch, ":")
+                    if r["surface"] == "surface:nbsp_linebreak":
+                        self.assertEqual(r.get("sub_stratum"), "nbsp_separator")
+                else:
+                    self.assertEqual(len(inj_spans), 1)
+                if r["surface"] == "surface:nbsp_linebreak":
+                    self.assertIn(r.get("sub_stratum"), ("pdf_hard_wrap", "nbsp_separator"))
+                    if r["injected_detector"] in ("ru.inn.10", "us.npi", "secret.github_pat"):
+                        self.assertEqual(r.get("sub_stratum"), "pdf_hard_wrap")
 
             self.assertTrue(saw_host_gold)
             self.assertTrue(saw_nerel_all_scope)

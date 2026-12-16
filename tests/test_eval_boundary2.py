@@ -20,6 +20,7 @@ if str(REPO_ROOT / "tools") not in sys.path:
 if str(REPO_ROOT / "tests") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "tests"))
 
+import build_baseline_report  # noqa: E402
 import eval_boundary2  # noqa: E402
 from _metrics import PrivacyPolicyError  # noqa: E402
 from test_eval_boundary1 import FakeCapiLib  # noqa: E402
@@ -215,7 +216,7 @@ def _create_synthetic_fixture(root: Path) -> tuple[Path, Path, list[dict[str, An
             "id": "ole2__stdlib__prose__main",
             "rel_path": "ole2/stdlib_prose_main.ole2",
             "format": "ole2",
-            "support_tier": "builtin",
+            "support_tier": "future_plugin",
             "extractor_id": "builtin.ole2",
             "encoding": "binary",
             "archetype": "prose",
@@ -608,25 +609,26 @@ class EvalBoundary2Tests(unittest.TestCase):
             # 4. Separate builtin vs future_plugin, End-to-End vs Attempted-Only Recall, and missing_tool counter
             bal_builtin = report["headline"]["profiles"]["balanced"]["builtin"]
             bal_future = report["headline"]["profiles"]["balanced"]["future_plugin"]
-            # builtin expected = txt(2) + csv(2) + docx(2) + zip(2) + ole2(2, skipped!) = 10; TP = 2+1+2+2+0 = 7
+            # builtin expected = txt(2) + csv(2) + docx(2) + zip(2) = 8; TP = 2+1+2+2 = 7 (ole2 is future_plugin!)
             self.assertEqual(bal_builtin["micro"]["tp"], 7)
-            self.assertEqual(bal_builtin["micro"]["fn"], 3)
-            self.assertAlmostEqual(bal_builtin["micro"]["recall"], 0.7, places=5)
-            self.assertEqual(bal_builtin["counts"]["skipped_objects"], 1)
+            self.assertEqual(bal_builtin["micro"]["fn"], 1)
+            self.assertAlmostEqual(bal_builtin["micro"]["recall"], 0.875, places=5)
+            self.assertEqual(bal_builtin["counts"]["skipped_objects"], 0)
 
-            # Attempted-Only excludes skipped ole2 -> TP=7, FN=1 (csv missed inn), recall = 7/8 = 0.875
+            # Attempted-Only matches End-to-End for builtin here -> TP=7, FN=1 (csv missed inn), recall = 7/8 = 0.875
             bal_builtin_att = report["diagnostics"]["attempted_only"]["balanced"]["builtin"]
             self.assertEqual(bal_builtin_att["micro"]["tp"], 7)
             self.assertEqual(bal_builtin_att["micro"]["fn"], 1)
             self.assertAlmostEqual(bal_builtin_att["micro"]["recall"], 0.875, places=5)
 
-            # future_plugin: pdf_complex (2 expected, skipped -> 0 TP) + eml (2 expected, 1 TP) = 1/4 = 0.25 End-to-End
+            # future_plugin: ole2 (2 expected, skipped -> 0 TP) + pdf_complex (2 expected, skipped -> 0 TP) + eml (2 expected, 1 TP) = 1/6 End-to-End
             self.assertEqual(bal_future["micro"]["tp"], 1)
-            self.assertEqual(bal_future["micro"]["fn"], 3)
-            self.assertAlmostEqual(bal_future["micro"]["recall"], 0.25, places=5)
+            self.assertEqual(bal_future["micro"]["fn"], 5)
+            self.assertAlmostEqual(bal_future["micro"]["recall"], 1.0 / 6.0, places=5)
+            self.assertEqual(bal_future["counts"]["skipped_objects"], 2)
             self.assertEqual(bal_future["counts"]["not_generated_missing_tool"], 1)
 
-            # future_plugin Attempted-Only excludes skipped pdf_complex -> eml only -> 1/2 = 0.5
+            # future_plugin Attempted-Only excludes skipped ole2 & pdf_complex -> eml only -> 1/2 = 0.5
             bal_future_att = report["diagnostics"]["attempted_only"]["balanced"]["future_plugin"]
             self.assertAlmostEqual(bal_future_att["micro"]["recall"], 0.5, places=5)
 
@@ -664,7 +666,7 @@ class EvalBoundary2Tests(unittest.TestCase):
             self.assertIn("future_plugin", mat_bal)
             self.assertIn("ru.inn.10", mat_bal["builtin"])
             self.assertIn("csv", mat_bal["builtin"]["ru.inn.10"])
-            self.assertEqual(mat_bal["builtin"]["ru.inn.10"]["ole2"]["skipped_fn"], 1)
+            self.assertEqual(mat_bal["future_plugin"]["ru.inn.10"]["ole2"]["skipped_fn"], 1)
             self.assertIn("pdf_complex", mat_bal["future_plugin"]["ru.inn.10"])
 
             # 7b. Bootstrap CI (B >= 1000) for F1 & dual FP/MiB + Wilson CI on unclustered synthetic docs
@@ -905,8 +907,8 @@ class EvalBoundary2Tests(unittest.TestCase):
             )
 
             cov = report["diagnostics"]["coverage"]
-            self.assertEqual(cov["builtin_extractors_expected"], 19)
-            self.assertEqual(len(cov["builtin_extractors_seen"]), 19)
+            self.assertEqual(cov["builtin_extractors_expected"], 18)
+            self.assertEqual(len(cov["builtin_extractors_seen"]), 18)
             self.assertGreaterEqual(len(cov["encodings_seen"]), 5)
 
             miss_tools = report["diagnostics"]["not_generated_missing_tool"]
@@ -1149,6 +1151,333 @@ class EvalBoundary2Tests(unittest.TestCase):
             # Clean noise builtin files should NOT be probed per-file when ole2 + pdf_complex already explained 2 skips
             self.assertNotIn("stdlib_prose_clean_noise.txt", per_file_checked)
             self.assertNotIn("stdlib_tables_with_headers_clean_noise.csv", per_file_checked)
+
+    def test_protected_skipped_by_reason_0700_telemetry_without_source_uri_and_value_hmac_opt_in(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            secret_corpus = tmp_path / "tier_c_docs"
+            secret_corpus.mkdir()
+            secret_file = secret_corpus / "secret_contract_999.pdf"
+            secret_file.write_bytes(b"%PDF-1.4\nencrypted\n")
+
+            seen_cmds: list[list[str]] = []
+            seen_telemetry_paths: list[Path] = []
+            seen_profiles: list[dict[str, Any]] = []
+
+            def fake_cli(cmd: list[str]) -> eval_boundary2.CliResult:
+                seen_cmds.append(list(cmd))
+                prof_p = Path(_parse_cli_arg(cmd, "--profile") or "")
+                seen_profiles.append(tomllib.loads(prof_p.read_text(encoding="utf-8")))
+                out_p = Path(_parse_cli_arg(cmd, "-o") or "")
+                tel_arg = _parse_cli_arg(cmd, "--object-telemetry")
+                has_hmac = "--include-value-hmac" in cmd
+                if tel_arg is not None:
+                    tel_p = Path(tel_arg)
+                    seen_telemetry_paths.append(tel_p)
+                    self.assertEqual(stat.S_IMODE(tel_p.parent.stat().st_mode), 0o700)
+                    self.assertEqual(stat.S_IMODE(tel_p.stat().st_mode), 0o600)
+                    tel_p.write_text(
+                        json.dumps(
+                            {
+                                "object_id": 1,
+                                "source_uri": secret_file.resolve().as_uri(),
+                                "format": "pdf",
+                                "status": "skipped",
+                                "skip_reason": "encrypted",
+                                "error_kind": None,
+                                "total_bytes": 19,
+                                "occurrence_count": 0,
+                            }
+                        )
+                        + "\n",
+                        encoding="utf-8",
+                    )
+                row = {
+                    "object_id": 2,
+                    "source_uri": secret_file.resolve().as_uri(),
+                    "format": "txt",
+                    "detector_key": "ru.inn.10",
+                    "severity": "high",
+                    "confidence_bp": 9500,
+                    "masked_preview": "77***93",
+                    "locator": "bytes 0..10",
+                    "raw_value": None,
+                }
+                if has_hmac:
+                    row["value_hmac"] = "a" * 64
+                out_p.write_text(json.dumps(row) + "\n", encoding="utf-8")
+                return eval_boundary2.CliResult(
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "discovered_objects": 2,
+                            "discovered_bytes": 100,
+                            "affected_objects": 1,
+                            "clean_objects": 0,
+                            "skipped_objects": 1,
+                            "skipped_by_reason": {"encrypted": 1},
+                            "errored_objects": 0,
+                            "total_occurrences": 1,
+                            "duration_ms": 10,
+                        }
+                    ),
+                )
+
+            # Default run: no --object-telemetry and no --include-value-hmac
+            rep_default = eval_boundary2.evaluate_boundary2(
+                tier="tier_c",
+                external_dir=secret_corpus,
+                cli_runner=fake_cli,
+            )
+            for cmd in seen_cmds:
+                self.assertNotIn("--object-telemetry", cmd)
+                self.assertNotIn("--include-value-hmac", cmd)
+            self.assertFalse(rep_default["include_value_hmac"])
+            self.assertEqual(
+                rep_default["headline"]["profiles"]["balanced"]["scan_summary"]["skipped_by_reason"],
+                {"encrypted": 1},
+            )
+
+            # Opt-in --object-telemetry + --include-value-hmac on Tier A/C
+            seen_cmds.clear()
+            seen_profiles.clear()
+            rep_opt = eval_boundary2.evaluate_boundary2(
+                tier="tier_a",
+                external_dir=secret_corpus,
+                source_id="doclaynet",
+                object_telemetry=True,
+                include_value_hmac=True,
+                cli_runner=fake_cli,
+            )
+            self.assertEqual(len(seen_telemetry_paths), 2)
+            for tp in seen_telemetry_paths:
+                self.assertFalse(tp.exists(), msg=f"Telemetry temp file leaked: {tp}")
+                self.assertFalse(tp.parent.exists(), msg=f"Telemetry 0700 dir leaked: {tp.parent}")
+            for cmd in seen_cmds:
+                self.assertIn("--object-telemetry", cmd)
+                self.assertIn("--include-value-hmac", cmd)
+            for prof_cfg in seen_profiles:
+                self.assertFalse(prof_cfg["include_raw_values"])
+            self.assertTrue(rep_opt["include_value_hmac"])
+            self.assertFalse(rep_opt["include_raw_values"])
+            bal = rep_opt["headline"]["profiles"]["balanced"]
+            self.assertTrue(bal["include_value_hmac"])
+            self.assertEqual(bal["value_hmac_rows_count"], 1)
+            self.assertEqual(bal["distinct_value_hmac_count"], 1)
+            self.assertEqual(bal["scan_summary"]["skipped_by_reason"], {"encrypted": 1})
+            tel_diag = rep_opt["diagnostics"]["object_telemetry"]["balanced"]
+            self.assertEqual(tel_diag["by_skip_reason"], {"encrypted": 1})
+            self.assertEqual(tel_diag["by_status"], {"skipped": 1})
+
+            serialized = json.dumps(rep_opt, ensure_ascii=False)
+            self.assertNotIn("source_uri", serialized)
+            self.assertNotIn("secret_contract_999", serialized)
+            self.assertNotIn("tier_c_docs", serialized)
+            self.assertNotIn("77***93", serialized)
+
+            # Crash during telemetry run still cleans up 0700 directory in try...finally
+            crash_tel_paths: list[Path] = []
+
+            def crashing_cli(cmd: list[str]) -> eval_boundary2.CliResult:
+                tel_arg = _parse_cli_arg(cmd, "--object-telemetry")
+                if tel_arg:
+                    crash_tel_paths.append(Path(tel_arg))
+                raise RuntimeError("crash mid-telemetry")
+
+            with self.assertRaises(RuntimeError):
+                eval_boundary2.evaluate_boundary2(
+                    tier="tier_c",
+                    external_dir=secret_corpus,
+                    object_telemetry=True,
+                    cli_runner=crashing_cli,
+                )
+            self.assertEqual(len(crash_tel_paths), 1)
+            self.assertFalse(crash_tel_paths[0].exists())
+            self.assertFalse(crash_tel_paths[0].parent.exists())
+
+    def test_build_baseline_report_preserves_diagnostics_and_compares_without_raw_pii(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            b1_hosted = {
+                "headline": {
+                    "profiles": {
+                        "balanced": {
+                            "exact": {
+                                "micro": {"tp": 500, "fp": 20, "fn": 100, "precision": 0.961538, "recall": 0.833333, "f1": 0.892857},
+                                "macro_supported": {"detectors_count": 103, "n_min": 10, "precision": 0.95, "recall": 0.84, "f1": 0.88},
+                            },
+                            "overlap": {"micro": {"tp": 520, "fp": 10, "fn": 80, "precision": 0.981132, "recall": 0.866667, "f1": 0.920354}},
+                        },
+                        "high_recall": {
+                            "exact": {
+                                "micro": {"tp": 540, "fp": 40, "fn": 60, "precision": 0.931034, "recall": 0.9, "f1": 0.915254},
+                                "macro_supported": {"detectors_count": 103, "n_min": 10, "precision": 0.92, "recall": 0.91, "f1": 0.91},
+                            },
+                            "overlap": {"micro": {"tp": 550, "fp": 25, "fn": 50, "precision": 0.956522, "recall": 0.916667, "f1": 0.93617}},
+                        },
+                    },
+                    "by_detector_profile_medium": {
+                        "ru.inn.10": {
+                            "balanced": {
+                                "text": {"exact": {"tp": 10, "fp": 0, "fn": 0, "precision": 1.0, "recall": 1.0, "f1": 1.0}, "overlap": {"tp": 10, "fp": 0, "fn": 0, "precision": 1.0, "recall": 1.0, "f1": 1.0}},
+                                "record": {"exact": {"tp": 10, "fp": 0, "fn": 0, "precision": 1.0, "recall": 1.0, "f1": 1.0}, "overlap": {"tp": 10, "fp": 0, "fn": 0, "precision": 1.0, "recall": 1.0, "f1": 1.0}},
+                            }
+                        }
+                    },
+                    "per_detector": {},
+                },
+                "provenance_tier": "tier_a",
+                "eval_only": False,
+                "splits_evaluated": ["holdout"],
+                "docs_evaluated": 5150,
+                "source_groups_count": 100,
+                "clustered": True,
+                "bootstrap_b": 1000,
+                "seed": 42,
+                "plan_detector_count": 103,
+                "packs_sha256": {"ads.pii.ru.adspack": "11" * 32},
+                "dataset_pins": {"nerel": {"registry_id": "nerel", "pin": "1.1"}},
+                "python_env_lock_sha256": "stdlib-only",
+                "diagnostics": {"by_sub_stratum": {"pdf_hard_wrap": {}, "nbsp_separator": {}}},
+                "text": "RAW_TEXT_SHOULD_BE_STRIPPED",
+                "fields": [{"name": "col", "value": "RAW_FIELD_SHOULD_BE_STRIPPED"}],
+                "misses": [{"raw_value": "SECRET_PII_MUST_BE_STRIPPED", "source_uri": "/home/secret/file.txt"}],
+            }
+            b2_stdlib = {
+                "boundary": "boundary_2",
+                "tier": "synthetic",
+                "provenance_tier": "tier_s",
+                "eval_only": True,
+                "bootstrap_b": 1000,
+                "seed": 42,
+                "headline": {
+                    "metric": "end_to_end_recall",
+                    "profiles": {
+                        "balanced": {
+                            "builtin": {
+                                "micro": {"tp": 700, "fp": 10, "fn": 50, "precision": 0.985915, "recall": 0.933333, "f1": 0.958904},
+                                "noise": {"fp_per_raw_file_mib": 12.5, "fp_per_canonical_utf8_mib": 6.2},
+                                "counts": {"documents": 140, "processed_objects": 140, "skipped_objects": 0, "errored_objects": 0},
+                            },
+                            "future_plugin": {
+                                "micro": {"tp": 50, "fp": 5, "fn": 150, "precision": 0.909091, "recall": 0.25, "f1": 0.392157},
+                                "noise": {"fp_per_raw_file_mib": 40.0, "fp_per_canonical_utf8_mib": 100.0},
+                                "counts": {"documents": 39, "processed_objects": 15, "skipped_objects": 24, "errored_objects": 0},
+                            },
+                        },
+                        "high_recall": {
+                            "builtin": {
+                                "micro": {"tp": 720, "fp": 15, "fn": 30, "precision": 0.979592, "recall": 0.96, "f1": 0.969697},
+                                "noise": {"fp_per_raw_file_mib": 15.0, "fp_per_canonical_utf8_mib": 7.5},
+                                "counts": {"documents": 140, "processed_objects": 140, "skipped_objects": 0, "errored_objects": 0},
+                            },
+                            "future_plugin": {
+                                "micro": {"tp": 60, "fp": 8, "fn": 140, "precision": 0.882353, "recall": 0.3, "f1": 0.447761},
+                                "noise": {"fp_per_raw_file_mib": 50.0, "fp_per_canonical_utf8_mib": 120.0},
+                                "counts": {"documents": 39, "processed_objects": 15, "skipped_objects": 24, "errored_objects": 0},
+                            },
+                        },
+                    },
+                },
+                "diagnostics": {
+                    "attempted_only": {
+                        "balanced": {
+                            "builtin": {"micro": {"tp": 700, "fp": 10, "fn": 50, "precision": 0.985915, "recall": 0.933333, "f1": 0.958904}},
+                            "future_plugin": {"micro": {"tp": 50, "fp": 5, "fn": 20, "precision": 0.909091, "recall": 0.714286, "f1": 0.8}},
+                        },
+                        "high_recall": {
+                            "builtin": {"micro": {"tp": 720, "fp": 15, "fn": 30, "precision": 0.979592, "recall": 0.96, "f1": 0.969697}},
+                            "future_plugin": {"micro": {"tp": 60, "fp": 8, "fn": 10, "precision": 0.882353, "recall": 0.857143, "f1": 0.869565}},
+                        },
+                    },
+                    "reveal_check": {
+                        "enabled": True,
+                        "scan_ulid": "01TESTSCANULID",
+                        "checked_objects": 5,
+                        "verified_findings": 12,
+                        "skipped_over_limit": 0,
+                        "consistent": True,
+                    },
+                    "coverage": {"builtin_extractors_expected": 18, "builtin_extractors_seen": ["builtin.text"]},
+                    "locator_summary": {"balanced": {"by_format": {"text": {"total": 5}}}},
+                    "not_generated_missing_tool": {"total": 9},
+                },
+                "packs_sha256": {"ads.pii.ru.adspack": "11" * 32, "ads.finance.adspack": "22" * 32},
+                "python_env_lock_sha256": "stdlib-only",
+                "misses": [{"raw_value": "ANOTHER_SECRET_PII_DO_NOT_LEAK"}],
+            }
+            b2_real = json.loads(json.dumps(b2_stdlib))
+            b2_real["python_env_lock_sha256"] = "venv_lock_sha_abc"
+
+            b1_p = tmp_path / "b1_hosted.json"
+            b2_p = tmp_path / "b2_stdlib.json"
+            b2_real_p = tmp_path / "b2_real.json"
+            out_json = tmp_path / "m2-5f-baseline.json"
+            out_md = tmp_path / "m2-5f-baseline.md"
+            b1_p.write_text(json.dumps(b1_hosted), encoding="utf-8")
+            b2_p.write_text(json.dumps(b2_stdlib), encoding="utf-8")
+            b2_real_p.write_text(json.dumps(b2_real), encoding="utf-8")
+
+            prev_p = REPO_ROOT / "baselines" / "m2-5e-baseline.json"
+            baseline = build_baseline_report.build_baseline_report(
+                boundary1_paths={"hosted_splits_holdout": b1_p},
+                boundary2_paths={"stdlib_stress": b2_p, "real_writers_venv": b2_real_p},
+                prev_baseline_path=prev_p,
+                schema_version="m2-5f-baseline-v1",
+                title="M2.5f Test Baseline",
+            )
+            md_text = build_baseline_report.format_baseline_markdown(baseline)
+            out_json.write_text(json.dumps(baseline, indent=2), encoding="utf-8")
+            out_md.write_text(md_text, encoding="utf-8")
+
+            # F1: "text" / "record" metric dicts and "text" in by_format MUST be preserved; string "text" / list "fields" MUST be stripped
+            dpm = baseline["boundary1"]["hosted_splits_holdout"]["headline"]["by_detector_profile_medium"]
+            self.assertIn("text", dpm["ru.inn.10"]["balanced"])
+            self.assertIn("record", dpm["ru.inn.10"]["balanced"])
+            self.assertIn("text", baseline["boundary2"]["stdlib_stress"]["diagnostics"]["locator_summary"]["balanced"]["by_format"])
+            self.assertNotIn("text", baseline["boundary1"]["hosted_splits_holdout"])
+            self.assertNotIn("fields", baseline["boundary1"]["hosted_splits_holdout"])
+
+            # F2: reproducibility merges packs_sha256, dataset_pins, venv_real_writers, and angryscan_detectors_git_sha
+            repro = baseline["reproducibility"]
+            self.assertEqual(repro["packs_sha256"], {"ads.finance.adspack": "22" * 32, "ads.pii.ru.adspack": "11" * 32})
+            self.assertIn("nerel", repro["dataset_pins"])
+            self.assertEqual(repro["python_env_lock_sha256"]["venv_real_writers"], "venv_lock_sha_abc")
+            if (REPO_ROOT.parent / "angryscan-detectors" / ".git").exists():
+                self.assertIsInstance(repro["angryscan_detectors_git_sha"], str)
+
+            # Unfiltered diagnostics.attempted_only and diagnostics.reveal_check MUST be preserved!
+            b2_saved = baseline["boundary2"]["stdlib_stress"]
+            self.assertEqual(b2_saved["diagnostics"]["attempted_only"], b2_stdlib["diagnostics"]["attempted_only"])
+            self.assertEqual(b2_saved["diagnostics"]["reveal_check"], b2_stdlib["diagnostics"]["reveal_check"])
+            self.assertTrue(b2_saved["diagnostics"]["reveal_check"]["enabled"])
+            self.assertTrue(b2_saved["diagnostics"]["reveal_check"]["consistent"])
+
+            # Zero raw PII or misses leaked
+            dumped = out_json.read_text(encoding="utf-8") + "\n" + md_text
+            self.assertNotIn("SECRET_PII_MUST_BE_STRIPPED", dumped)
+            self.assertNotIn("ANOTHER_SECRET_PII_DO_NOT_LEAK", dumped)
+            self.assertNotIn("RAW_TEXT_SHOULD_BE_STRIPPED", dumped)
+            self.assertNotIn("RAW_FIELD_SHOULD_BE_STRIPPED", dumped)
+            self.assertNotIn("misses", baseline["boundary1"]["hosted_splits_holdout"])
+            self.assertNotIn("misses", b2_saved)
+
+            # Comparison table M2.5e -> M2.5f present
+            self.assertIn("comparison", baseline)
+            self.assertIn("M2.5e -> M2.5f", md_text)
+            self.assertIn("hosted_splits_holdout", md_text)
+            self.assertIn("stdlib_stress", md_text)
+
+            # Rejects Boundary 2 report without enabled reveal_check unless allow_disabled_reveal=True
+            b2_no_rev = json.loads(json.dumps(b2_stdlib))
+            b2_no_rev["diagnostics"]["reveal_check"] = {"enabled": False}
+            b2_no_rev_p = tmp_path / "b2_no_rev.json"
+            b2_no_rev_p.write_text(json.dumps(b2_no_rev), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                build_baseline_report.build_baseline_report(
+                    boundary1_paths={"hosted_splits_holdout": b1_p},
+                    boundary2_paths={"stdlib_stress": b2_no_rev_p},
+                )
 
 
 if __name__ == "__main__":

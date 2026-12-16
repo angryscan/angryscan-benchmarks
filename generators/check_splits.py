@@ -85,9 +85,9 @@ BUILTIN_V2_FORMATS: frozenset[str] = frozenset({
     "tzst",
     "bz2",
     "tbz2",
-    "ole2",
 })
 FUTURE_PLUGIN_V2_FORMATS: frozenset[str] = frozenset({
+    "ole2",
     "pdf_complex",
     "pdf_scanned",
     "eml",

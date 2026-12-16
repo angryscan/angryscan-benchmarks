@@ -48,7 +48,7 @@ from gen_documents_v2 import (  # noqa: E402
     write_documents_v2,
 )
 
-EXPECTED_19_EXTRACTORS: frozenset[str] = frozenset({
+EXPECTED_18_EXTRACTORS: frozenset[str] = frozenset({
     "builtin.text",
     "builtin.csv",
     "builtin.json",
@@ -60,7 +60,6 @@ EXPECTED_19_EXTRACTORS: frozenset[str] = frozenset({
     "builtin.gzip",
     "builtin.zstd",
     "builtin.bzip2",
-    "builtin.ole2",
     "builtin.xlsx",
     "builtin.docx",
     "builtin.pptx",
@@ -111,9 +110,11 @@ def _decode_rfc8878_raw_frame(frame: bytes) -> bytes:
 
 
 class FormatRegistryTests(unittest.TestCase):
-    def test_registry_covers_19_builtin_extractors_5_encodings_and_future_plugins(self) -> None:
-        self.assertEqual(BUILTIN_EXTRACTOR_IDS, EXPECTED_19_EXTRACTORS)
-        self.assertEqual(len(BUILTIN_EXTRACTOR_IDS), 19)
+    def test_registry_covers_18_builtin_extractors_5_encodings_and_future_plugins(self) -> None:
+        self.assertEqual(BUILTIN_EXTRACTOR_IDS, EXPECTED_18_EXTRACTORS)
+        self.assertEqual(len(BUILTIN_EXTRACTOR_IDS), 18)
+        self.assertEqual(FORMAT_REGISTRY["ole2"].support_tier, "future_plugin")
+        self.assertEqual(FORMAT_REGISTRY["ole2"].extractor_id, "builtin.ole2")
 
         for enc_fmt in ("txt_utf8", "txt_cp1251", "txt_koi8r", "txt_win1252", "txt_utf16"):
             self.assertIn(enc_fmt, FORMAT_REGISTRY)
@@ -122,6 +123,8 @@ class FormatRegistryTests(unittest.TestCase):
 
         self.assertTrue(BUILTIN_V2_FORMATS.issubset(FORMAT_REGISTRY.keys()))
         self.assertTrue(FUTURE_PLUGIN_V2_FORMATS.issubset(FORMAT_REGISTRY.keys()))
+        self.assertIn("ole2", FUTURE_PLUGIN_V2_FORMATS)
+        self.assertNotIn("ole2", BUILTIN_V2_FORMATS)
 
         for fmt_id, spec in FORMAT_REGISTRY.items():
             self.assertIsInstance(spec, FormatSpec)
@@ -131,7 +134,7 @@ class FormatRegistryTests(unittest.TestCase):
             self.assertIn(spec.generator_mode, VALID_GENERATOR_MODES)
             self.assertTrue(len(spec.archetypes) >= 1, msg=fmt_id)
             if spec.support_tier == "builtin":
-                self.assertIn(spec.extractor_id, EXPECTED_19_EXTRACTORS)
+                self.assertIn(spec.extractor_id, EXPECTED_18_EXTRACTORS)
             if spec.generator_mode == "stdlib_stress":
                 self.assertIsNotNone(spec.stdlib_fn, msg=f"{fmt_id} missing stdlib_fn")
             if spec.generator_mode == "real_writer":
@@ -194,6 +197,36 @@ class DocumentsV2GenerationTests(unittest.TestCase):
             )
             self.assertEqual({ev["detector_key"] for ev in tbl_wh_row["expected_values"]}, set(ALL_103_DETECTORS))
             self.assertEqual({ev["detector_key"] for ev in tbl_hl_row["expected_values"]}, set(ALL_103_DETECTORS))
+
+            # auth.password_combo produces synchronous double span (pii.email + auth.password_combo [val_start, val_end))
+            self.assertEqual(prose_row["expected_counts_by_detector"]["auth.password_combo"], 1)
+            self.assertGreaterEqual(prose_row["expected_counts_by_detector"]["pii.email"], 2)
+            prose_combo_ev = next(ev for ev in prose_row["expected_values"] if ev["detector_key"] == "auth.password_combo")
+            self.assertNotIn("@synth.example.org", prose_combo_ev["value"])
+            self.assertNotIn(":", prose_combo_ev["value"])
+            self.assertNotIn(";", prose_combo_ev["value"])
+            self.assertGreaterEqual(tbl_wh_row["expected_counts_by_detector"]["pii.email"], 2)
+            self.assertGreaterEqual(tbl_hl_row["expected_counts_by_detector"]["pii.email"], 2)
+            wh_records = [
+                json.loads(line)
+                for line in (out1 / tbl_wh_row["baseline_rel_path"]).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            combo_rec = next(
+                r for r in wh_records if any(e["detector_key"] == "auth.password_combo" for e in r["expected"])
+            )
+            combo_exps = [e for e in combo_rec["expected"] if e["detector_key"] in ("pii.email", "auth.password_combo")]
+            # Must contain email + password sharing the same field_index with 1-byte separator between them
+            combo_by_field = {}
+            for e in combo_exps:
+                combo_by_field.setdefault(e["field_index"], []).append(e)
+            paired = [es for es in combo_by_field.values() if {x["detector_key"] for x in es} == {"pii.email", "auth.password_combo"}]
+            self.assertEqual(len(paired), 1)
+            pair_sorted = sorted(paired[0], key=lambda x: x["start"])
+            self.assertEqual(pair_sorted[0]["detector_key"], "pii.email")
+            self.assertEqual(pair_sorted[1]["detector_key"], "auth.password_combo")
+            f_bytes = combo_rec["fields"][pair_sorted[0]["field_index"]]["value"].encode("utf-8")
+            self.assertEqual(f_bytes[pair_sorted[0]["end"] : pair_sorted[1]["start"]], b":") if b":" in f_bytes else self.assertEqual(f_bytes[pair_sorted[0]["end"] : pair_sorted[1]["start"]], b";")
 
             # 4. All archetypes + clean noise present
             archetypes = {r["archetype"] for r in manifest1}
@@ -283,6 +316,8 @@ class DocumentsV2GenerationTests(unittest.TestCase):
             self.assertTrue((out1 / tzst_row["rel_path"]).read_bytes().startswith(ZSTD_MAGIC))
 
             ole2_row = next(r for r in manifest1 if r["format"] == "ole2" and r["variant"] == "main")
+            self.assertEqual(ole2_row["support_tier"], "future_plugin")
+            self.assertEqual(ole2_row["extractor_id"], "builtin.ole2")
             ole2_bytes = (out1 / ole2_row["rel_path"]).read_bytes()
             self.assertTrue(ole2_bytes.startswith(OLE2_MAGIC))
             self.assertEqual(struct.unpack_from("<I", ole2_bytes, 60)[0], 0xFFFFFFFE)

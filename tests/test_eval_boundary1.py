@@ -65,6 +65,7 @@ class FakeCapiLib:
         self.active_plans: set[int] = set()
         self.active_scratches: set[int] = set()
         self.active_findings: dict[int, list[eval_boundary1.AdsFindingViewT]] = {}
+        self.active_candidates: dict[int, list[Any]] = {}
         self.double_frees: list[tuple[str, int]] = []
         self.plan_options_seen: list[dict[str, int]] = []
         self.loaded_pubkeys: list[bytes] = []
@@ -1385,6 +1386,349 @@ class ReviewRegressionTests(unittest.TestCase):
                 self.assertTrue(oos_diag["truncated"])
                 self.assertEqual(len(oos_diag["items"]), 1)
                 self.assertEqual(oos_diag["by_profile_detector"]["balanced"], {"pii.email": 2})
+
+    def test_sub_stratum_diagnostics_with_legacy_fallback_and_headline_first(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pack_path, pub_path, _ = _make_dummy_pack_and_pub(tmp_path)
+
+            recs = [
+                {
+                    "doc_id": "sub_wrap",
+                    "source_id": "nerel",
+                    "source_group_id": "g_wrap",
+                    "provenance_tier": "tier_a",
+                    "eval_only": False,
+                    "split": "dev",
+                    "medium": "text",
+                    "text": "77070\n83893",
+                    "spans": [
+                        {
+                            "start": 0,
+                            "end": 11,
+                            "label": "ru.inn.10",
+                            "detector_key": "ru.inn.10",
+                            "origin": "injected",
+                            "artifact_valid": True,
+                        }
+                    ],
+                    "schema_scope": ["ru.inn.10"],
+                    "schema_scope_mode": "all",
+                    "surface": "surface:nbsp_linebreak",
+                    "sub_stratum": "pdf_hard_wrap",
+                },
+                {
+                    "doc_id": "sub_sep",
+                    "source_id": "nerel",
+                    "source_group_id": "g_sep",
+                    "provenance_tier": "tier_a",
+                    "eval_only": False,
+                    "split": "dev",
+                    "medium": "text",
+                    "text": "+7\u00A0916\u00A0123\u00A045\u00A067",
+                    "spans": [
+                        {
+                            "start": 0,
+                            "end": len("+7\u00A0916\u00A0123\u00A045\u00A067".encode("utf-8")),
+                            "label": "ru.phone",
+                            "detector_key": "ru.phone",
+                            "origin": "injected",
+                            "artifact_valid": True,
+                        }
+                    ],
+                    "schema_scope": ["ru.phone"],
+                    "schema_scope_mode": "all",
+                    "surface": "surface:nbsp_linebreak",
+                    "sub_stratum": "nbsp_separator",
+                },
+                {
+                    "doc_id": "sub_legacy",
+                    "source_id": "nerel",
+                    "source_group_id": "g_leg",
+                    "provenance_tier": "tier_a",
+                    "eval_only": False,
+                    "split": "dev",
+                    "medium": "text",
+                    "text": "+7\u00A0999\u00A0111\u00A022\u00A033",
+                    "spans": [
+                        {
+                            "start": 0,
+                            "end": len("+7\u00A0999\u00A0111\u00A022\u00A033".encode("utf-8")),
+                            "label": "ru.phone",
+                            "detector_key": "ru.phone",
+                            "origin": "injected",
+                            "artifact_valid": True,
+                        }
+                    ],
+                    "schema_scope": ["ru.phone"],
+                    "schema_scope_mode": "all",
+                    "surface": "surface:nbsp_linebreak",
+                    # No sub_stratum field -> legacy JSONL fallback to "nbsp_separator"
+                },
+            ]
+
+            def scan_text_fn(raw: bytes, prof: int) -> list[dict[str, Any]]:
+                txt = raw.decode("utf-8")
+                if txt.startswith("+7"):
+                    return [{"detector_key": "ru.phone", "start": 0, "end": len(raw), "confidence": 0.9}]
+                return []
+
+            fake_lib = FakeCapiLib(scan_text_fn=scan_text_fn)
+            with eval_boundary1.AngryscanCapi(
+                pack_paths=[pack_path],
+                pubkey_paths=[pub_path],
+                _lib_override=fake_lib,
+            ) as engine:
+                rep = eval_boundary1.evaluate_boundary1(engine, recs, pack_paths=[pack_path])
+
+            self.assertEqual(next(iter(rep.keys())), "headline")
+            by_sub = rep["diagnostics"]["by_sub_stratum"]
+            self.assertIn("pdf_hard_wrap", by_sub)
+            self.assertIn("nbsp_separator", by_sub)
+            self.assertEqual(by_sub["pdf_hard_wrap"]["balanced"]["exact"]["micro"]["fn"], 1)
+            self.assertEqual(by_sub["nbsp_separator"]["balanced"]["exact"]["micro"]["tp"], 2)
+
+            txt_out = eval_boundary1.format_text_report(rep)
+            self.assertTrue(txt_out.splitlines()[0].startswith("Boundary 1 Headline Score"))
+            self.assertIn("sub_stratum", txt_out)
+
+    def test_candidates_capi_48b_struct_subthreshold_scores_and_legacy_fallback(self) -> None:
+        if ctypes.sizeof(ctypes.c_size_t) == 8:
+            self.assertEqual(ctypes.sizeof(eval_boundary1.AdsCandidateViewT), 48)
+        self.assertEqual(eval_boundary1.ADS_CANDIDATE_FLAG_PASSED_THRESHOLD, 1)
+        self.assertEqual(eval_boundary1.ADS_CANDIDATE_FLAG_SURVIVED_ARBITRATION, 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pack_path, pub_path, _ = _make_dummy_pack_and_pub(tmp_path)
+
+            # 1) Legacy library without ads_scan_*_candidates -> fallback sets raw_logit=None, passed=True, survived=True
+            legacy_lib = FakeCapiLib(
+                scan_text_fn=lambda raw, prof: [
+                    {"detector_key": "ru.inn.10", "start": 0, "end": 10, "confidence": 0.9}
+                ]
+            )
+            legacy_rec = {
+                "doc_id": "leg_1",
+                "source_id": "nerel",
+                "source_group_id": "g_leg",
+                "provenance_tier": "tier_a",
+                "eval_only": False,
+                "split": "dev",
+                "medium": "text",
+                "text": "7707083893",
+                "spans": [
+                    {
+                        "start": 0,
+                        "end": 10,
+                        "label": "ru.inn.10",
+                        "detector_key": "ru.inn.10",
+                        "origin": "injected",
+                        "artifact_valid": True,
+                    }
+                ],
+                "schema_scope": ["ru.inn.10"],
+                "schema_scope_mode": "all",
+            }
+            scores_legacy = tmp_path / "scores_legacy.jsonl"
+            with eval_boundary1.AngryscanCapi(
+                pack_paths=[pack_path],
+                pubkey_paths=[pub_path],
+                _lib_override=legacy_lib,
+            ) as engine:
+                self.assertFalse(engine.has_candidates_api)
+                eval_boundary1.evaluate_boundary1(
+                    engine, [legacy_rec], pack_paths=[pack_path], scores_out_path=scores_legacy
+                )
+            leg_rows = [json.loads(ln) for ln in scores_legacy.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(leg_rows), 2)
+            for row in leg_rows:
+                self.assertIsNone(row["raw_logit"])
+                self.assertTrue(row["passed_threshold"])
+                self.assertTrue(row["survived_arbitration"])
+
+            # 2) Library WITH ads_scan_*_candidates
+            cand_lib = FakeCapiLib()
+
+            def _to_cand_view(it: dict[str, Any]) -> Any:
+                det_id = cand_lib.key_to_id[it["detector_key"]]
+                f_idx = it.get("field_index")
+                conf = float(it.get("confidence", 0.5))
+                conf_bp = int(it.get("confidence_bp", round(conf * 10000)))
+                cflags = 0
+                if it.get("passed_threshold", True):
+                    cflags |= eval_boundary1.ADS_CANDIDATE_FLAG_PASSED_THRESHOLD
+                if it.get("survived_arbitration", True):
+                    cflags |= eval_boundary1.ADS_CANDIDATE_FLAG_SURVIVED_ARBITRATION
+                return eval_boundary1.AdsCandidateViewT(
+                    detector_id=det_id,
+                    severity=int(it.get("severity", 2)),
+                    confidence_bp=conf_bp,
+                    _reserved0=0,
+                    field_index=eval_boundary1.ADS_FIELD_INDEX_NONE if f_idx is None else int(f_idx),
+                    flags=int(it.get("flags", 0)),
+                    validator_strength=int(it.get("validator_strength", 2)),
+                    candidate_flags=cflags,
+                    start=int(it["start"]),
+                    end=int(it["end"]),
+                    raw_logit=float(it.get("raw_logit", 0.0)),
+                )
+
+            def _scan_text_cands(plan: Any, scratch: Any, text_ptr: Any, text_len: int, options: Any, out_cands: Any) -> int:
+                opts = ctypes.cast(options, ctypes.POINTER(eval_boundary1.AdsScanOptionsT)).contents
+                prof = int(opts.profile)
+                raw = b"" if (text_ptr is None or text_len == 0) else ctypes.string_at(text_ptr, text_len)
+                items = []
+                if b"7707083893" in raw:
+                    items.append({"detector_key": "ru.inn.10", "start": 0, "end": 10, "confidence": 0.91, "raw_logit": 2.31, "passed_threshold": True, "survived_arbitration": True})
+                if b"1234567890" in raw:
+                    # Sub-threshold valid candidate matching gold span -> is_tp=True, passed=False
+                    items.append({"detector_key": "us.npi", "start": 0, "end": 10, "confidence": 0.39, "raw_logit": -0.45, "passed_threshold": False, "survived_arbitration": False})
+                    # Duplicate sub-threshold candidate on same gold span -> at most 1:1 is_tp=True
+                    items.append({"detector_key": "us.npi", "start": 0, "end": 10, "confidence": 0.35, "raw_logit": -0.62, "passed_threshold": False, "survived_arbitration": False})
+                    # Sub-threshold non-gold noise -> is_tp=False, passed=False
+                    items.append({"detector_key": "card.cvv", "start": 11, "end": 14, "confidence": 0.23, "raw_logit": -1.2, "passed_threshold": False, "survived_arbitration": False})
+                    # Passed threshold but suppressed by arbitration -> passed=True, survived=False, NOT counted in Exact/IoU
+                    items.append({"detector_key": "ru.okpo.10", "start": 0, "end": 10, "confidence": 0.75, "raw_logit": 1.1, "passed_threshold": True, "survived_arbitration": False})
+                    # Non-finite raw_logit (NaN / Inf) MUST be normalized to None for valid RFC 8259 JSON
+                    items.append({"detector_key": "auth.login", "start": 0, "end": 5, "confidence": 0.20, "raw_logit": float("nan"), "passed_threshold": False, "survived_arbitration": False})
+                    items.append({"detector_key": "auth.password", "start": 0, "end": 5, "confidence": 0.20, "raw_logit": float("inf"), "passed_threshold": False, "survived_arbitration": False})
+                views = [_to_cand_view(it) for it in items]
+                h = cand_lib._alloc_handle()
+                cand_lib.active_candidates[h] = views
+                ctypes.cast(out_cands, ctypes.POINTER(ctypes.c_void_p))[0] = h
+                return eval_boundary1.ADS_OK
+
+            def _scan_record_cands(plan: Any, scratch: Any, fields_ptr: Any, num_fields: int, options: Any, out_cands: Any) -> int:
+                items = [
+                    {"detector_key": "card.cvv", "field_index": 0, "start": 0, "end": 3, "confidence": 0.40, "raw_logit": -0.40, "passed_threshold": False, "survived_arbitration": False}
+                ]
+                views = [_to_cand_view(it) for it in items]
+                h = cand_lib._alloc_handle()
+                cand_lib.active_candidates[h] = views
+                ctypes.cast(out_cands, ctypes.POINTER(ctypes.c_void_p))[0] = h
+                return eval_boundary1.ADS_OK
+
+            def _cands_len(cands: Any) -> int:
+                return len(cand_lib.active_candidates.get(cand_lib._ptr_val(cands), ()))
+
+            def _cands_get(cands: Any, idx: int, out_view: Any) -> int:
+                views = cand_lib.active_candidates.get(cand_lib._ptr_val(cands))
+                if views is None or idx >= len(views):
+                    return eval_boundary1.ADS_ERR_INVALID_ARGUMENT
+                ctypes.cast(out_view, ctypes.POINTER(eval_boundary1.AdsCandidateViewT))[0] = views[idx]
+                return eval_boundary1.ADS_OK
+
+            def _cands_free(cands: Any) -> None:
+                h = cand_lib._ptr_val(cands)
+                if h == 0:
+                    return
+                if h not in cand_lib.active_candidates:
+                    cand_lib.double_frees.append(("candidates", h))
+                    return
+                del cand_lib.active_candidates[h]
+
+            cand_lib.ads_scan_text_candidates = _FakeCapiFunc(_scan_text_cands)
+            cand_lib.ads_scan_record_candidates = _FakeCapiFunc(_scan_record_cands)
+            cand_lib.ads_candidates_len = _FakeCapiFunc(_cands_len)
+            cand_lib.ads_candidates_get = _FakeCapiFunc(_cands_get)
+            cand_lib.ads_candidates_free = _FakeCapiFunc(_cands_free)
+
+            cand_recs = [
+                {
+                    "doc_id": "c_tp",
+                    "source_id": "nerel",
+                    "source_group_id": "g_1",
+                    "provenance_tier": "tier_a",
+                    "eval_only": False,
+                    "split": "dev",
+                    "medium": "text",
+                    "text": "7707083893",
+                    "spans": [{"start": 0, "end": 10, "label": "ru.inn.10", "detector_key": "ru.inn.10", "origin": "injected", "artifact_valid": True}],
+                    "schema_scope": ["ru.inn.10", "us.npi", "card.cvv", "ru.okpo.10"],
+                    "schema_scope_mode": "all",
+                },
+                {
+                    "doc_id": "c_sub",
+                    "source_id": "nerel",
+                    "source_group_id": "g_2",
+                    "provenance_tier": "tier_a",
+                    "eval_only": False,
+                    "split": "dev",
+                    "medium": "text",
+                    "text": "1234567890 999",
+                    "spans": [{"start": 0, "end": 10, "label": "us.npi", "detector_key": "us.npi", "origin": "injected", "artifact_valid": True}],
+                    "schema_scope": ["ru.inn.10", "us.npi", "card.cvv", "ru.okpo.10"],
+                    "schema_scope_mode": "all",
+                },
+                {
+                    "doc_id": "c_rec",
+                    "source_id": "nerel",
+                    "source_group_id": "g_3",
+                    "provenance_tier": "tier_a",
+                    "eval_only": False,
+                    "split": "dev",
+                    "medium": "record",
+                    "fields": [{"name": "cvv", "value": "742"}],
+                    "spans": [{"start": 0, "end": 3, "field_index": 0, "label": "card.cvv", "detector_key": "card.cvv", "origin": "injected", "artifact_valid": True}],
+                    "schema_scope": ["ru.inn.10", "us.npi", "card.cvv", "ru.okpo.10"],
+                    "schema_scope_mode": "all",
+                },
+            ]
+
+            scores_cand = tmp_path / "scores_cand.jsonl"
+            with eval_boundary1.AngryscanCapi(
+                pack_paths=[pack_path],
+                pubkey_paths=[pub_path],
+                _lib_override=cand_lib,
+            ) as engine:
+                self.assertTrue(engine.has_candidates_api)
+                rep_cand = eval_boundary1.evaluate_boundary1(
+                    engine, cand_recs, pack_paths=[pack_path], scores_out_path=scores_cand
+                )
+
+            self.assertEqual(cand_lib.active_candidates, {})
+            self.assertEqual(cand_lib.double_frees, [])
+
+            # Sub-threshold and arbitration-suppressed candidates MUST NOT count as Exact/Overlap detections!
+            bal_ex = rep_cand["headline"]["profiles"]["balanced"]["exact"]["micro"]
+            self.assertEqual((bal_ex["tp"], bal_ex["fp"], bal_ex["fn"]), (1, 0, 2))
+            bal_ov = rep_cand["headline"]["profiles"]["balanced"]["overlap"]["micro"]
+            self.assertEqual((bal_ov["tp"], bal_ov["fp"], bal_ov["fn"]), (1, 0, 2))
+
+            c_rows = [json.loads(ln) for ln in scores_cand.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            npi_bal = [r for r in c_rows if r["doc_id"] == "c_sub" and r["profile"] == "balanced" and r["detector_key"] == "us.npi"]
+            self.assertEqual(len(npi_bal), 2)
+            self.assertEqual(sum(1 for r in npi_bal if r["is_tp"]), 1)
+            tp_npi = next(r for r in npi_bal if r["is_tp"])
+            self.assertAlmostEqual(tp_npi["raw_logit"], -0.45, places=5)
+            self.assertFalse(tp_npi["passed_threshold"])
+            self.assertFalse(tp_npi["survived_arbitration"])
+
+            cvv_noise = next(r for r in c_rows if r["doc_id"] == "c_sub" and r["profile"] == "balanced" and r["detector_key"] == "card.cvv")
+            self.assertFalse(cvv_noise["is_tp"])
+            self.assertFalse(cvv_noise["passed_threshold"])
+            self.assertAlmostEqual(cvv_noise["raw_logit"], -1.2, places=5)
+
+            okpo_sup = next(r for r in c_rows if r["doc_id"] == "c_sub" and r["profile"] == "balanced" and r["detector_key"] == "ru.okpo.10")
+            self.assertTrue(okpo_sup["passed_threshold"])
+            self.assertFalse(okpo_sup["survived_arbitration"])
+            self.assertAlmostEqual(okpo_sup["raw_logit"], 1.1, places=5)
+
+            cvv_rec = next(r for r in c_rows if r["doc_id"] == "c_rec" and r["profile"] == "balanced" and r["detector_key"] == "card.cvv")
+            self.assertTrue(cvv_rec["is_tp"])
+            self.assertFalse(cvv_rec["passed_threshold"])
+            self.assertAlmostEqual(cvv_rec["raw_logit"], -0.40, places=5)
+
+            # NaN/Inf raw_logit serialized as JSON null (valid strict RFC 8259 JSON, parse_constant raises if NaN/Inf leaked)
+            raw_jsonl = scores_cand.read_text(encoding="utf-8")
+            for ln in raw_jsonl.splitlines():
+                if ln.strip():
+                    json.loads(ln, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"Invalid JSON constant {c}")))
+            nan_row = next(r for r in c_rows if r["doc_id"] == "c_sub" and r["profile"] == "balanced" and r["detector_key"] == "auth.login")
+            inf_row = next(r for r in c_rows if r["doc_id"] == "c_sub" and r["profile"] == "balanced" and r["detector_key"] == "auth.password")
+            self.assertIsNone(nan_row["raw_logit"])
+            self.assertIsNone(inf_row["raw_logit"])
 
 
 if __name__ == "__main__":

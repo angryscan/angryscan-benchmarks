@@ -104,6 +104,7 @@ __all__ = [
     "gen_us_rtn_v2",
     "gen_value_v2",
     "gen_value_with_meta_v2",
+    "split_password_combo",
     "inflect_ru_first_name",
     "inflect_ru_full_name",
     "inflect_ru_last_name",
@@ -216,6 +217,16 @@ class GeneratedValueV2:
     detector_key: str
     surface: str
     case_name: str | None = None
+    sub_stratum: str | None = None
+
+
+def split_password_combo(val: str) -> tuple[str, str]:
+    """Split an `email[:;]password` combo into `(email_part, pass_part)`."""
+    for sep in (":", ";"):
+        if sep in val:
+            email_part, pass_part = val.split(sep, 1)
+            return email_part, pass_part
+    raise ValueError(f"Expected ':' or ';' delimiter in auth.password_combo value: {val!r}")
 
 
 def is_luhn_valid(digits: str) -> bool:
@@ -763,10 +774,12 @@ _HYPHEN_NBSP_DETECTORS: frozenset[str] = frozenset(
 )
 
 
-def _apply_nbsp_linebreak(rng: random.Random, text: str, detector_key: str) -> str:
-    """Insert realistic NBSP/NNBSP/newline breaks without corrupting contiguous tokens."""
+def _apply_nbsp_linebreak_with_sub_stratum(
+    rng: random.Random, text: str, detector_key: str
+) -> tuple[str, str]:
+    """Insert realistic NBSP/NNBSP/newline breaks and classify sub_stratum (Branch 1/2/3 vs Branch 4)."""
     if "\n" in text and (" " in text or "\u00A0" in text):
-        return text.replace(" ", rng.choice(["\u00A0", "\u202F"]))
+        return text.replace(" ", rng.choice(["\u00A0", "\u202F"])), "nbsp_separator"
     if " " in text:
         parts = text.split(" ")
         if len(parts) >= 3:
@@ -777,20 +790,27 @@ def _apply_nbsp_linebreak(rng: random.Random, text: str, detector_key: str) -> s
                     sep = "\n" if idx == break_idx else rng.choice(["\u00A0", "\u202F"])
                     out.append(sep)
                 out.append(part)
-            return "".join(out)
+            return "".join(out), "nbsp_separator"
         sep = rng.choice(["\u00A0", "\u202F", "\n"])
-        return sep.join(parts)
+        return sep.join(parts), "nbsp_separator"
     for delim in (".", "-", ":", "/", "@"):
         if delim in text and len(text) >= 6:
             idx = text.find(delim, 1, len(text) - 1)
             if idx > 0:
                 if delim == "-" and detector_key in _HYPHEN_NBSP_DETECTORS and rng.random() < 0.4:
-                    return text[:idx] + "\u202F-\u202F" + text[idx + 1:]
-                return text[: idx + 1] + "\n" + text[idx + 1:]
+                    return text[:idx] + "\u202F-\u202F" + text[idx + 1:], "nbsp_separator"
+                return text[: idx + 1] + "\n" + text[idx + 1:], "nbsp_separator"
+    # Branch 4: mid-token hard line wrap (preserved deliberately for pdf_hard_wrap diagnostics)
     if len(text) >= 2:
         cut = len(text) // 2
-        return text[:cut] + "\n" + text[cut:]
-    return text + "\n"
+        return text[:cut] + "\n" + text[cut:], "pdf_hard_wrap"
+    return text + "\n", "pdf_hard_wrap"
+
+
+def _apply_nbsp_linebreak(rng: random.Random, text: str, detector_key: str) -> str:
+    """Insert realistic NBSP/NNBSP/newline breaks without corrupting contiguous tokens."""
+    wrapped, _ = _apply_nbsp_linebreak_with_sub_stratum(rng, text, detector_key)
+    return wrapped
 
 
 def _gen_canonical(rng: random.Random, detector_key: str) -> str:
@@ -1027,7 +1047,7 @@ def _gen_real_format(rng: random.Random, detector_key: str) -> str:
     if detector_key == "crypto.bip39_seed":
         return gen_crypto_bip39(rng, 24)
     if detector_key == "auth.password_combo":
-        return f"acct{rng.randint(100, 999)}|{ _high_entropy_token(rng, 10) }!{rng.randint(1, 9)}"
+        return f"acct{rng.randint(100, 999)}@synth.example.org;{_high_entropy_token(rng, 10)}!{rng.randint(1, 9)}"
     if detector_key == "secret.dsn_uri":
         pw = _high_entropy_token(rng, 14)
         return f"postgresql://svc_app:{pw}@db.internal:5432/core?sslmode=require"
@@ -1142,11 +1162,13 @@ def gen_value_with_meta_v2(
             ])
         else:
             base = _gen_canonical(rng, detector_key)
+        wrapped, sub_stratum = _apply_nbsp_linebreak_with_sub_stratum(rng, base, detector_key)
         return GeneratedValueV2(
-            value=_apply_nbsp_linebreak(rng, base, detector_key),
+            value=wrapped,
             detector_key=detector_key,
             surface=surface,
             case_name=None,
+            sub_stratum=sub_stratum,
         )
 
     # surface == "surface:morphology_cases"

@@ -659,10 +659,12 @@ def compute_stratum_delta_prior(
     b_hr_confs: list[float],
     bal_thr: float,
     hr_thr: float,
+    sub_fn_logits: list[float] | None = None,
 ) -> tuple[float, bool, float | None]:
     """Compute exact `delta_prior`, `non_score_fn`, and `obs_prec` per design.md §6.2."""
     norm_prof = _normalize_profile(profile)
     b_hr_count = len(b_hr_confs)
+    sub_logits = list(sub_fn_logits or ())
 
     if fp > 0:
         obs_prec = (tp + 0.5) / (tp + fp + 1.0)
@@ -674,6 +676,14 @@ def compute_stratum_delta_prior(
 
     if fn == 0:
         return 0.0, False, None
+
+    if sub_logits:
+        target_thr = bal_thr if norm_prof == "balanced" else hr_thr
+        med_sub = float(statistics.median(sub_logits))
+        raw_delta = _logit(target_thr) - med_sub + 0.15
+        delta_prior = round(min(max(raw_delta, 0.0), DELTA_PRIOR_MAX), 6)
+        non_score_fn = fn > len(sub_logits)
+        return delta_prior, non_score_fn, None
 
     if norm_prof == "balanced" and b_hr_count > 0:
         med_b_hr = float(statistics.median(b_hr_confs))
@@ -798,6 +808,8 @@ def analyze_calibration(
 
     scores_by_det: dict[str, list[dict[str, Any]]] = defaultdict(list)
     scores_by_stratum: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    sub_fn_logits_by_stratum: dict[tuple[str, str, str], list[float]] = defaultdict(list)
+    seen_sub_fn_gold: dict[tuple[str, str, str, str], float] = {}
     all_samples: list[tuple[float, bool]] = []
     tp_confs_all: list[float] = []
     fp_confs_all: list[float] = []
@@ -809,12 +821,29 @@ def analyze_calibration(
         is_tp = bool(rec["is_tp"])
         prof = _normalize_profile(rec.get("profile"))
         med = _normalize_medium(rec.get("medium"))
+        passed_thr = bool(rec.get("passed_threshold", True))
+        survived_arb = bool(rec.get("survived_arbitration", True))
+        if not (passed_thr and survived_arb):
+            if not passed_thr and is_tp:
+                raw_logit = rec.get("raw_logit")
+                if isinstance(raw_logit, (int, float)) and not isinstance(raw_logit, bool) and math.isfinite(float(raw_logit)):
+                    logit_f = float(raw_logit)
+                    g_span_id = rec.get("gold_span_id")
+                    if isinstance(g_span_id, str) and g_span_id:
+                        g_key = (det, prof, med, g_span_id)
+                        if g_key not in seen_sub_fn_gold or logit_f > seen_sub_fn_gold[g_key]:
+                            seen_sub_fn_gold[g_key] = logit_f
+                    else:
+                        sub_fn_logits_by_stratum[(det, prof, med)].append(logit_f)
+            continue
         norm_rec = {
             **rec,
             "profile": prof,
             "medium": med,
             "confidence": conf,
             "is_tp": is_tp,
+            "passed_threshold": passed_thr,
+            "survived_arbitration": survived_arb,
         }
         scores_by_det[det].append(norm_rec)
         scores_by_stratum[(det, prof, med)].append(norm_rec)
@@ -825,6 +854,9 @@ def analyze_calibration(
             fp_confs_all.append(conf)
         by_medium_all[med].append(norm_rec)
 
+    for (det, prof, med, _), logit_f in seen_sub_fn_gold.items():
+        sub_fn_logits_by_stratum[(det, prof, med)].append(logit_f)
+
     ece_all, brier_all = compute_ece_and_brier(all_samples)
     temp_all = grid_search_temperature(all_samples)
 
@@ -834,6 +866,7 @@ def analyze_calibration(
 
     all_detectors = sorted(
         set(scores_by_det.keys())
+        | {k[0] for k in sub_fn_logits_by_stratum}
         | {k[0] for k in b1_stratum_counts}
         | set(corpus_per_det.keys())
         | set(expected_by_det.keys())
@@ -872,6 +905,7 @@ def analyze_calibration(
         det_strata_keys: set[tuple[str, str]] = {
             (k[1], k[2]) for k in scores_by_stratum if k[0] == det
         }
+        det_strata_keys |= {(k[1], k[2]) for k in sub_fn_logits_by_stratum if k[0] == det}
         det_strata_keys |= {(k[1], k[2]) for k in b1_stratum_counts if k[0] == det}
         det_strata_keys |= {(k[1], k[2]) for k in expected_by_stratum if k[0] == det}
 
@@ -917,6 +951,7 @@ def analyze_calibration(
                 and hr_thr_d <= float(r["confidence"]) < bal_thr_d
             ]
 
+            s_sub_fn_logits = sub_fn_logits_by_stratum.get((det, prof, med), [])
             s_delta_prior, s_non_score_fn, s_obs_prec = compute_stratum_delta_prior(
                 profile=prof,
                 tp=s_tp,
@@ -926,6 +961,7 @@ def analyze_calibration(
                 b_hr_confs=b_hr_confs,
                 bal_thr=bal_thr_d,
                 hr_thr=hr_thr_d,
+                sub_fn_logits=s_sub_fn_logits,
             )
 
             s_thr = bal_thr_d if prof == "balanced" else hr_thr_d
@@ -976,6 +1012,8 @@ def analyze_calibration(
                 "observed_precision_smoothed": round(s_obs_prec, 6) if s_obs_prec is not None else None,
                 "b_hr_count": len(b_hr_confs),
                 "b_hr_median": round(float(statistics.median(b_hr_confs)), 6) if b_hr_confs else None,
+                "sub_fn_count": len(s_sub_fn_logits),
+                "sub_fn_median_logit": round(float(statistics.median(s_sub_fn_logits)), 6) if s_sub_fn_logits else None,
                 "delta_prior": s_delta_prior,
                 "non_score_fn": s_non_score_fn,
                 "reduce_full_cell_llr": s_reduce_fc,
@@ -1043,6 +1081,10 @@ def analyze_calibration(
             agg_rows = [r for r in det_scores if r["profile"] == agg_prof] or det_scores
             agg_confs = [float(r["confidence"]) for r in agg_rows]
             agg_mean_conf = (sum(agg_confs) / len(agg_confs)) if agg_confs else None
+            agg_sub_fn_logits = (
+                sub_fn_logits_by_stratum.get((det, agg_prof, "text"), [])
+                + sub_fn_logits_by_stratum.get((det, agg_prof, "record"), [])
+            )
             delta_prior, _, _ = compute_stratum_delta_prior(
                 profile=agg_prof,
                 tp=tp,
@@ -1052,6 +1094,7 @@ def analyze_calibration(
                 b_hr_confs=det_b_hr_all,
                 bal_thr=bal_thr_d,
                 hr_thr=hr_thr_d,
+                sub_fn_logits=agg_sub_fn_logits,
             )
             non_score_fn = any(s["non_score_fn"] for s in det_strata_list)
 
@@ -1219,7 +1262,8 @@ def analyze_calibration(
         "thresholds_loaded_count": len(thresholds_map),
         "splits_loaded": resolved_splits,
         "cases_loaded": len(case_list),
-        "scores_count": len(scores),
+        "scores_count": len(all_samples),
+        "raw_scores_count": len(scores),
         "summary": {
             "tp": sum_tp,
             "fp": sum_fp,

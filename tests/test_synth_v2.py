@@ -49,6 +49,7 @@ from _synth_v2 import (  # noqa: E402
     gen_us_npi_v2,
     gen_value_v2,
     gen_value_with_meta_v2,
+    split_password_combo,
     inflect_ru_first_name,
     inflect_ru_full_name,
     inflect_ru_last_name,
@@ -446,6 +447,37 @@ class SynthV2RestoredPoolsAndSurfacesTests(unittest.TestCase):
         self.assertEqual(cases_seen, set(RUSSIAN_CASES))
         self.assertTrue(hyphenated_seen)
         self.assertTrue(all("-" in s for s in RU_HYPHENATED_LAST_NAMES_M + RU_HYPHENATED_LAST_NAMES_F))
+
+    def test_auth_password_combo_semicolon_real_format_and_sub_stratum_classification(self) -> None:
+        rng = random.Random(1030)
+        combos = [gen_value_with_meta_v2(rng, "auth.password_combo", surface="surface:real_formats") for _ in range(20)]
+        for c in combos:
+            self.assertIn("@synth.example.org;", c.value)
+            self.assertNotIn("|", c.value)
+            self.assertIsNone(c.sub_stratum)
+            email_part, pass_part = split_password_combo(c.value)
+            self.assertTrue(email_part.endswith("@synth.example.org"))
+            self.assertTrue(len(pass_part) >= 10)
+
+        # Branch 4 (mid-token '\n') MUST be preserved and tagged "pdf_hard_wrap"
+        for det in ("ru.inn.10", "secret.github_pat", "us.npi"):
+            meta4 = gen_value_with_meta_v2(rng, det, surface="surface:nbsp_linebreak")
+            self.assertIn("\n", meta4.value)
+            self.assertEqual(meta4.sub_stratum, "pdf_hard_wrap")
+
+        # Branch 1/2/3 (incl. auth.password_combo Branch 3 on '.') MUST be tagged "nbsp_separator"
+        for det in ("ru.phone", "card.pan", "ru.birth_date", "auth.password_combo"):
+            meta_sep = gen_value_with_meta_v2(rng, det, surface="surface:nbsp_linebreak")
+            self.assertEqual(meta_sep.sub_stratum, "nbsp_separator", msg=f"det={det} val={meta_sep.value!r}")
+            if det == "auth.password_combo":
+                self.assertIn(".\n", meta_sep.value)
+                email_part, pass_part = split_password_combo(meta_sep.value)
+                self.assertIn("\n", email_part)
+                self.assertNotIn("\n", pass_part)
+
+        # Canonical / real_formats / morphology_cases have sub_stratum=None
+        self.assertIsNone(gen_value_with_meta_v2(rng, "ru.inn.10", surface="surface:canonical").sub_stratum)
+        self.assertIsNone(gen_value_with_meta_v2(rng, "ru.full_name", surface="surface:morphology_cases").sub_stratum)
 
 
 if __name__ == "__main__":

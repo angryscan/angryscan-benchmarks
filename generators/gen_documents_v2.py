@@ -1,7 +1,7 @@
 """Extensible `FORMAT_REGISTRY` and paired Boundary 2 generator for `.cache/documents_v2/` (`m2-5e`).
 
 Generates paired canonical documents across:
-- All 19 built-in `ads-extract` extractors (`support_tier="builtin"`) + 5 text encodings
+- All 18 built-in `ads-extract` extractors (`support_tier="builtin"`) + 5 text encodings
   (`UTF-8`, `CP1251`, `KOI8-R`, `Windows-1252`, `UTF-16LE/BE`).
 - Future M3/M4 plugin formats (`support_tier="future_plugin"`): `pdf_complex`, `pdf_scanned`,
   `eml`, `mbox`, `rtf`, `epub`, `sqlite`, `parquet`, `png`, `tiff`, plus `external_cli`
@@ -94,6 +94,7 @@ try:
         RUSSIAN_CASES,
         SURFACE_STRATA,
         gen_value_with_meta_v2,
+        split_password_combo,
     )
 except ImportError:
     from _format_writers import (
@@ -156,6 +157,7 @@ except ImportError:
         RUSSIAN_CASES,
         SURFACE_STRATA,
         gen_value_with_meta_v2,
+        split_password_combo,
     )
 
 DEFAULT_SEED = 20250303
@@ -264,8 +266,8 @@ _FORMAT_SPECS: tuple[FormatSpec, ...] = (
     FormatSpec("tzst", "builtin", ("prose", "tables_with_headers", "tables_headerless", "configs_logs"), "inherited", "stdlib_stress", "builtin.zstd", _render_tzst_stdlib, None),
     FormatSpec("bz2", "builtin", ("prose", "tables_with_headers", "tables_headerless", "configs_logs"), "inherited", "stdlib_stress", "builtin.bzip2", build_bzip2_bytes, None),
     FormatSpec("tbz2", "builtin", ("prose", "tables_with_headers", "tables_headerless", "configs_logs"), "inherited", "stdlib_stress", "builtin.bzip2", _render_tbz2_stdlib, None),
-    FormatSpec("ole2", "builtin", ("prose",), "txt", "stdlib_stress", "builtin.ole2", build_ole2_escalation_marker, None),
-    # --- Future M3/M4 plugins ---
+    # --- Future M3/M4 plugins & OLE2 escalation marker ---
+    FormatSpec("ole2", "future_plugin", ("prose",), "txt", "stdlib_stress", "builtin.ole2", build_ole2_escalation_marker, None),
     FormatSpec("pdf_complex", "future_plugin", ("prose", "tables_with_headers"), "txt_rendered", "stdlib_stress", None, build_pdf_complex_stdlib, build_pdf_complex_real),
     FormatSpec("pdf_scanned", "future_plugin", ("prose", "tables_with_headers"), "txt_rendered", "stdlib_stress", None, build_pdf_scanned_stdlib, build_pdf_scanned_real),
     FormatSpec("eml", "future_plugin", ("prose", "tables_with_headers", "configs_logs"), "txt", "stdlib_stress", None, build_eml_stdlib, None),
@@ -607,10 +609,26 @@ def _build_canonical_corpus(seed: int) -> CanonicalCorpus:
             fields_wh.append({"name": col_name, "value": val})
             fields_hl.append({"name": "", "value": val})
             vbytes = len(val.encode("utf-8"))
-            exp_wh.append({"detector_key": det, "value": val, "field_index": col_idx, "start": 0, "end": vbytes})
-            exp_hl.append({"detector_key": det, "value": val, "field_index": col_idx, "start": 0, "end": vbytes})
-            table_items_wh.append({"detector_key": det, "value": val, "row_index": row_idx, "col_name": col_name})
-            table_items_hl.append({"detector_key": det, "value": val, "row_index": row_idx, "col_name": ""})
+            if det == "auth.password_combo":
+                email_part, pass_part = split_password_combo(val)
+                eb_len = len(email_part.encode("utf-8"))
+                pb_len = len(pass_part.encode("utf-8"))
+                sep_len = vbytes - eb_len - pb_len
+                pair_spans = [
+                    {"detector_key": "pii.email", "value": email_part, "field_index": col_idx, "start": 0, "end": eb_len},
+                    {"detector_key": "auth.password_combo", "value": pass_part, "field_index": col_idx, "start": eb_len + sep_len, "end": vbytes},
+                ]
+                exp_wh.extend(pair_spans)
+                exp_hl.extend(dict(s) for s in pair_spans)
+                table_items_wh.append({"detector_key": "pii.email", "value": email_part, "row_index": row_idx, "col_name": col_name})
+                table_items_wh.append({"detector_key": "auth.password_combo", "value": pass_part, "row_index": row_idx, "col_name": col_name})
+                table_items_hl.append({"detector_key": "pii.email", "value": email_part, "row_index": row_idx, "col_name": ""})
+                table_items_hl.append({"detector_key": "auth.password_combo", "value": pass_part, "row_index": row_idx, "col_name": ""})
+            else:
+                exp_wh.append({"detector_key": det, "value": val, "field_index": col_idx, "start": 0, "end": vbytes})
+                exp_hl.append({"detector_key": det, "value": val, "field_index": col_idx, "start": 0, "end": vbytes})
+                table_items_wh.append({"detector_key": det, "value": val, "row_index": row_idx, "col_name": col_name})
+                table_items_hl.append({"detector_key": det, "value": val, "row_index": row_idx, "col_name": ""})
 
         note_val = comma_notes[row_idx % len(comma_notes)]
         amt_val = f"{1200 + row_idx * 17}.50"
@@ -659,17 +677,38 @@ def _build_canonical_corpus(seed: int) -> CanonicalCorpus:
         val = gen_value_with_meta_v2(rng, det, surface=surf).value.replace("\n", " ")
         config_pairs.append((key_name, val))
         config_lines.append(f"{key_name}={val}")
-        config_items.append({"detector_key": det, "value": val, "field_name": key_name})
         config_fields.append({"name": key_name, "value": val})
-        config_exp.append(
-            {
-                "detector_key": det,
-                "value": val,
-                "field_index": idx,
-                "start": 0,
-                "end": len(val.encode("utf-8")),
-            }
-        )
+        if det == "auth.password_combo":
+            email_part, pass_part = split_password_combo(val)
+            vbytes = len(val.encode("utf-8"))
+            eb_len = len(email_part.encode("utf-8"))
+            pb_len = len(pass_part.encode("utf-8"))
+            sep_len = vbytes - eb_len - pb_len
+            config_items.append({"detector_key": "pii.email", "value": email_part, "field_name": key_name})
+            config_items.append({"detector_key": "auth.password_combo", "value": pass_part, "field_name": key_name})
+            config_exp.append(
+                {"detector_key": "pii.email", "value": email_part, "field_index": idx, "start": 0, "end": eb_len}
+            )
+            config_exp.append(
+                {
+                    "detector_key": "auth.password_combo",
+                    "value": pass_part,
+                    "field_index": idx,
+                    "start": eb_len + sep_len,
+                    "end": vbytes,
+                }
+            )
+        else:
+            config_items.append({"detector_key": det, "value": val, "field_name": key_name})
+            config_exp.append(
+                {
+                    "detector_key": det,
+                    "value": val,
+                    "field_index": idx,
+                    "start": 0,
+                    "end": len(val.encode("utf-8")),
+                }
+            )
 
     # Benign config traps
     config_pairs.extend([("app_version", "v2.4.18"), ("default_password", "changeme"), ("port", "8443")])
@@ -809,15 +848,7 @@ def _project_prose_for_encoding(
     for start in range(0, len(items), 4):
         paras.append(" ".join(it.line_text for it in items[start : start + 4]))
     text = "\n\n".join(paras) + "\n"
-    expected = [
-        {
-            "detector_key": it.detector_key,
-            "value": it.value,
-            "surface": it.surface,
-            **({"case_name": it.case_name} if it.case_name else {}),
-        }
-        for it in items
-    ]
+    expected = _expected_from_items(tuple(items))
     return text, expected
 
 
@@ -879,14 +910,20 @@ def _write_baselines(out_root: Path, corpus: CanonicalCorpus) -> dict[str, str]:
 def _expected_from_items(items: tuple[EntityItem, ...]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for it in items:
-        rec: dict[str, Any] = {
-            "detector_key": it.detector_key,
-            "value": it.value,
-            "surface": it.surface,
-        }
-        if it.case_name is not None:
-            rec["case_name"] = it.case_name
-        out.append(rec)
+        if it.detector_key == "auth.password_combo":
+            email_part, pass_part = split_password_combo(it.value)
+            pairs = (("pii.email", email_part), ("auth.password_combo", pass_part))
+        else:
+            pairs = ((it.detector_key, it.value),)
+        for det_key, span_val in pairs:
+            rec: dict[str, Any] = {
+                "detector_key": det_key,
+                "value": span_val,
+                "surface": it.surface,
+            }
+            if it.case_name is not None:
+                rec["case_name"] = it.case_name
+            out.append(rec)
     return out
 
 
