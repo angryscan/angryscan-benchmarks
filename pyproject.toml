@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "angryscan-benchmarks"
+version = "0.2.0"
+description = "Independent benchmark corpus, format parity suite, and LLR calibration harness for angryscan"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+dependencies = []
+
+[project.optional-dependencies]
+# Permissive optional packages for local .venv only.
+# Base benchmark harness (Tier S, stdlib_stress, check_splits.py, unittest) requires zero third-party packages.
+real-writers = [
+  "openpyxl==3.1.5",      # MIT
+  "python-docx==1.1.2",   # MIT
+  "reportlab==4.3.1",     # BSD-3-Clause (strictly without rl-renderPM / libart_lgpl)
+  "odfpy==1.4.1",         # Apache-2.0 explicitly selected from dual Apache-2.0/GPL-2.0+
+  "pyarrow==19.0.1",      # Apache-2.0
+  "Pillow==11.1.0",       # MIT-CMU / HPND (with FreeType attribution)
+]
+venv = [
+  "openpyxl==3.1.5",         # MIT
+  "python-docx==1.1.2",      # MIT
+  "reportlab==4.3.1",        # BSD-3-Clause (strictly without rl-renderPM / libart_lgpl)
+  "odfpy==1.4.1",            # Apache-2.0 explicitly selected from dual Apache-2.0/GPL-2.0+
+  "pyarrow==19.0.1",         # Apache-2.0
+  "Pillow==11.1.0",          # MIT-CMU / HPND (with FreeType attribution)
+  "datasets==3.3.2",         # Apache-2.0 (always enforce trust_remote_code=False)
+  "huggingface_hub==0.29.3", # Apache-2.0
+]
+
+[tool.setuptools]
+packages = []
+py-modules = []
+
+[tool.angryscan_benchmarks.license_policy]
+forbidden_packages = ["rl-renderpm", "py7zr"]
+chardet_min_version = "7.0.0"
+mpl2_allowed_packages = ["certifi", "tqdm"]
+odfpy_selected_license = "Apache-2.0"
+pillow_freetype_attribution = "FreeType (FTL selected per Pillow binary/source distribution; verify system libfribidi if shaping is enabled)"

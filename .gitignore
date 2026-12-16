@@ -4,3 +4,9 @@ __pycache__/
 *.tmp
 reports/
 .DS_Store
+.cache/
+*.enc
+tmp_eval*/
+local_corpus/
+byod/
+*.byod.*

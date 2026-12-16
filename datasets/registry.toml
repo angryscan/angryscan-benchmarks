@@ -1,0 +1,790 @@
+# Three-tier dataset pin registry for angryscan-benchmarks (M2.5e).
+#
+# Security & Privacy Policy:
+# - trust_remote_code = false is MANDATORY for every source.
+# - Tier A: open / permissive external corpora (downloaded strictly into .cache/tier_a/).
+# - Tier B: restricted / gated / non-permissive corpora (requires --allow-restricted,
+#           eval_only = true, never allowed in CI or calibrate_llr.py, stored in .cache/tier_b/).
+# - Tier C: local BYOD corpus via --local-corpus <path> (0 network calls, eval_only = true).
+# - Rejected LLM-synthetic / span-less / Faker corpora are explicitly blocked below.
+
+[registry]
+schema_version = 1
+policy = "benchmark-first-three-tier"
+
+[rejected_sources]
+reason = "External LLM-synthetic PII, span-less corpora, and Faker-injected datasets are excluded by Benchmark-First policy."
+ids = [
+  "ai4privacy",
+  "gretel-pii",
+  "nemotron-pii",
+  "redmadrobot/pii_benchmark",
+  "wolframko/russian-pii-66k",
+  "redacbench",
+  "enron",
+  "kaggle-pii-essays",
+]
+patterns = [
+  "ai4privacy",
+  "gretel-pii",
+  "gretelai/gretel-pii",
+  "nemotron-pii",
+  "nvidia/nemotron-pii",
+  "redmadrobot-rnd/pii_benchmark",
+  "redmadrobot/pii_benchmark",
+  "wolframko/russian-pii-66k",
+  "redacbench",
+  "enron",
+  "kaggle pii essays",
+  "kaggle_pii_essays",
+  "pii-detection-removal-from-educational-data",
+]
+
+# ============================================================================
+# TIER A: Open / Permissive Real Corpora (+ 1 valid_synthetic side-bench)
+# ============================================================================
+
+[[sources]]
+id = "tab"
+name = "Text Anonymization Benchmark (TAB)"
+tier = "tier_a"
+provenance_tier = "tier_a"
+license = "MIT"
+eval_only = false
+origin = "real_court_cases"
+fetch_kind = "github_tarball"
+url = "https://github.com/NorskRegnesentral/text-anonymization-benchmark"
+pin = "v1.0-echr-master"
+commit = "master"
+sha256 = ""
+snapshot_date = "2025-01-01"
+trust_remote_code = false
+allow_as_injection_host = true
+exclude_labels = ["NO_MASK"]
+schema_scope_mode = "whitelist"
+schema_scope = [
+  "PERSON",
+  "CODE",
+  "LOC",
+  "ORG",
+  "DEM",
+  "DATETIME",
+  "QUANTITY",
+  "MISC",
+]
+notes = "1268 ECHR cases; exclude NO_MASK mentions during ingestion and host selection."
+
+[[sources]]
+id = "nerel"
+name = "NEREL Russian Nested NER Dataset"
+tier = "tier_a"
+provenance_tier = "tier_a"
+license = "CC-BY-2.5"
+attribution_required = true
+attribution_text = "Russian Wikinews texts via NEREL (CC-BY-2.5); attribution to Wikinews contributors required."
+eval_only = false
+origin = "real_news_wikinews"
+fetch_kind = "github_tarball"
+url = "https://github.com/nerel-ds/NEREL"
+pin = "v1.1"
+commit = "master"
+sha256 = ""
+snapshot_date = "2025-01-01"
+trust_remote_code = false
+allow_as_injection_host = true
+clean_sentence_fp_all_detectors = true
+schema_scope_mode = "whitelist"
+schema_scope = [
+  "PERSON",
+  "ORGANIZATION",
+  "LOCATION",
+  "CITY",
+  "COUNTRY",
+  "DATE",
+  "NUMBER",
+  "MONEY",
+  "TIME",
+]
+notes = "Primary RU text host for Real-Hosted Valid Injection; clean sentences count FP across all 103 detectors."
+
+[[sources]]
+id = "factrueval_2016"
+name = "FactRuEval-2016"
+tier = "tier_a"
+provenance_tier = "tier_a"
+license = "MIT + CC-BY / CC-BY-SA"
+attribution_required = true
+attribution_text = "FactRuEval-2016: annotations MIT; texts CC-BY/CC-BY-SA (chaskor.ru) and CC-BY-2.5 (Wikinews)."
+eval_only = true
+origin = "real_news_chaskor_wikinews"
+fetch_kind = "github_tarball"
+url = "https://github.com/dialogue-evaluation/factRuEval-2016"
+pin = "factrueval-2016-master"
+commit = "master"
+sha256 = ""
+snapshot_date = "2025-01-01"
+trust_remote_code = false
+allow_as_injection_host = false
+schema_scope_mode = "whitelist"
+schema_scope = [
+  "PER",
+  "ORG",
+  "LOC",
+]
+notes = "eval_only = true due to CC-BY-SA ShareAlike text isolation."
+
+[[sources]]
+id = "creddata"
+name = "Samsung CredData"
+tier = "tier_a"
+provenance_tier = "tier_a"
+license = "Apache-2.0 (tooling); per-RepoID permissive license allowlist"
+eval_only = false
+origin = "real_code_regex_obfuscated"
+fetch_kind = "github_tarball"
+url = "https://github.com/Samsung/CredData"
+pin = "creddata-main"
+commit = "main"
+sha256 = ""
+snapshot_date = "2025-01-01"
+trust_remote_code = false
+allow_as_injection_host = true
+require_artifact_valid_for_calibration = true
+allowed_repo_licenses = [
+  "MIT",
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "CC0-1.0",
+  "Unlicense",
+]
+schema_scope_mode = "whitelist"
+schema_scope = [
+  "auth.*",
+  "secret.*",
+  "it.pem_certificate",
+  "pii.email",
+]
+notes = "Include strictly files with license/<RepoID> in allowed_repo_licenses; mark regex-obfuscated broken tokens with artifact_valid=false."
+
+[[sources]]
+id = "gleif"
+name = "GLEIF Golden Copy LEI2"
+tier = "tier_a"
+provenance_tier = "tier_a"
+license = "CC0-1.0"
+eval_only = false
+origin = "real_public_registry"
+fetch_kind = "http_download"
+url = "https://goldencopy.gleif.org/api/v2/golden-copies/publishes/lei2/latest"
+pin = "lei2-latest"
+commit = ""
+sha256 = ""
+snapshot_date = "2025-01-01"
+trust_remote_code = false
+allow_as_injection_host = false
+schema_scope_mode = "whitelist"
+schema_scope = [
+  "finance.lei",
+  "ru.legal_entity_name",
+]
+notes = "Record snapshot publication date and SHA-256 on download."
+
+[[sources]]
+id = "ffiec_nic"
+name = "FFIEC National Information Center (NIC)"
+tier = "tier_a"
+provenance_tier = "tier_a"
+license = "Public Domain (17 U.S.C. 105)"
+eval_only = false
+origin = "real_us_gov_public_domain"
+fetch_kind = "portal_discovery"
+url = "https://www.ffiec.gov/NPW"
+pin = "CSV_ATTRIBUTES_ACTIVE:ID_ABA_PRIM"
+commit = ""
+sha256 = ""
+snapshot_date = "2025-01-01"
+trust_remote_code = false
+allow_as_injection_host = false
+schema_scope_mode = "whitelist"
+schema_scope = ["us.rtn"]
+notes = "ABA routing transit numbers (ID_ABA_PRIM -> us.rtn)."
+
+[[sources]]
+id = "cms_nppes"
+name = "CMS NPPES NPI Dissemination"
+tier = "tier_a"
+provenance_tier = "tier_a"
+license = "Public Domain (17 U.S.C. 105)"
+eval_only = false
+origin = "real_us_gov_public_domain"
+fetch_kind = "portal_discovery"
+url = "https://download.cms.gov/nppes/"
+pin = "NPPES_Data_Dissemination_latest"
+commit = ""
+sha256 = ""
+snapshot_date = "2025-01-01"
+trust_remote_code = false
+allow_as_injection_host = false
+excluded_fields = ["EIN"]
+schema_scope_mode = "whitelist"
+schema_scope = ["us.npi"]
+notes = "NPI provider identifiers (us.npi) without EIN (suppressed under FOIA)."
+
+[[sources]]
+id = "fdic"
+name = "FDIC BankFind Institutions"
+tier = "tier_a"
+provenance_tier = "tier_a"
+license = "Public Domain (17 U.S.C. 105)"
+eval_only = false
+origin = "real_us_gov_public_domain"
+fetch_kind = "portal_discovery"
+url = "https://www.fdic.gov/"
+pin = "fdic-institutions-latest"
+commit = ""
+sha256 = ""
+snapshot_date = "2025-01-01"
+trust_remote_code = false
+allow_as_injection_host = false
+noise_only = true
+schema_scope_mode = "noise_only"
+schema_scope = []
+notes = "Real US bank names and addresses used as clean negative noise."
+
+[[sources]]
+id = "irs_eo_bmf"
+name = "IRS Exempt Organizations Business Master File (EO BMF)"
+tier = "tier_a"
+provenance_tier = "tier_a"
+license = "Public Domain (17 U.S.C. 105)"
+eval_only = false
+origin = "real_us_gov_public_domain"
+fetch_kind = "portal_discovery"
+url = "https://www.irs.gov/charities-non-profits/exempt-organizations-business-master-file-extract-eo-bmf"
+pin = "eo_bmf_latest"
+commit = ""
+sha256 = ""
+snapshot_date = "2025-01-01"
+trust_remote_code = false
+allow_as_injection_host = false
+schema_scope_mode = "whitelist"
+schema_scope = ["us.ein"]
+notes = "US Employer Identification Numbers (us.ein) of exempt organizations."
+
+[[sources]]
+id = "sec_edgar"
+name = "SEC EDGAR Bulk Submissions and Company Facts"
+tier = "tier_a"
+provenance_tier = "tier_a"
+license = "Public Domain (17 U.S.C. 105)"
+eval_only = false
+origin = "real_us_gov_public_domain"
+fetch_kind = "http_download"
+url = "https://www.sec.gov/Archives/edgar/daily-index/bulkdata/submissions.zip"
+secondary_urls = [
+  "https://www.sec.gov/Archives/edgar/daily-index/xbrl/companyfacts.zip",
+]
+pin = "sec-edgar-bulk-latest"
+commit = ""
+sha256 = ""
+snapshot_date = "2025-01-01"
+trust_remote_code = false
+allow_as_injection_host = false
+require_user_agent = true
+rate_limit_rps = 10
+schema_scope_mode = "whitelist"
+schema_scope = [
+  "us.ein",
+  "us.address",
+  "finance.lei",
+]
+notes = "Requires descriptive non-empty User-Agent and strict <= 10 req/s rate limit."
+
+[[sources]]
+id = "ofac_sdn"
+name = "US Treasury OFAC SDN List"
+tier = "tier_a"
+provenance_tier = "tier_a"
+license = "Public Domain (17 U.S.C. 105)"
+eval_only = false
+origin = "real_us_gov_public_domain"
+fetch_kind = "portal_discovery"
+url = "https://sanctionslist.ofac.treas.gov/"
+pin = "ofac-sdn-latest"
+commit = ""
+sha256 = ""
+snapshot_date = "2025-01-01"
+trust_remote_code = false
+allow_as_injection_host = false
+schema_scope_mode = "whitelist"
+schema_scope = ["crypto.wallet.*"]
+notes = "Real sanctioned digital currency addresses (crypto.wallet.*)."
+
+[[sources]]
+id = "fns_opendata_ul"
+name = "FNS Russia Open Data (Legal Entities / UL-only)"
+tier = "tier_a"
+provenance_tier = "tier_a"
+license = "Open Data Russia (Federal Law 8-FZ)"
+attribution_required = true
+attribution_text = "ФНС России (nalog.gov.ru/opendata), открытые данные согласно 8-ФЗ от 09.02.2009."
+eval_only = true
+origin = "real_ru_gov_open_data"
+fetch_kind = "portal_discovery"
+url = "https://www.nalog.gov.ru/opendata/"
+pin = "fns-opendata-ul-xml-passport"
+commit = ""
+sha256 = ""
+snapshot_date = "2025-01-01"
+trust_remote_code = false
+allow_as_injection_host = false
+ru_ul_only = true
+xml_passport_required = true
+tls_verify = true
+exclude_entity_types = ["IP", "FL"]
+schema_scope_mode = "whitelist"
+schema_scope = [
+  "ru.inn.10",
+  "ru.ogrn",
+  "ru.legal_entity_name",
+]
+notes = "Portal discovery or explicit --passport-url <meta.xml>; strictly UL-only: drop 12-digit INN, 15-digit OGRNIP, and IP/FL entries; requires valid TLS or --ru-ca-bundle."
+
+[[sources]]
+id = "cbr_bik_ed807"
+name = "Bank of Russia BIK Reference (ED807 / XML_bic.asp)"
+tier = "tier_a"
+provenance_tier = "tier_a"
+license = "Open Data Russia (Federal Law 8-FZ)"
+attribution_required = true
+attribution_text = "Банк России (cbr.ru/PSystem/system_p/), открытые данные согласно 8-ФЗ от 09.02.2009."
+eval_only = true
+origin = "real_ru_gov_open_data"
+fetch_kind = "portal_discovery"
+url = "https://www.cbr.ru/PSystem/system_p/"
+pin = "ED807_XML_bic"
+commit = ""
+sha256 = ""
+snapshot_date = "2025-01-01"
+trust_remote_code = false
+allow_as_injection_host = false
+ru_ul_only = true
+xml_passport_required = false
+tls_verify = true
+schema_scope_mode = "whitelist"
+schema_scope = [
+  "ru.bank_account_le",
+  "ru.legal_entity_name",
+]
+notes = "CBR ED807 / XML_bic.asp correspondent accounts and BIK financial reference (portal discovery, not 8-FZ meta.xml); requires valid TLS or --ru-ca-bundle."
+
+[[sources]]
+id = "rosobrnadzor_fbdrl"
+name = "Rosobrnadzor Open Data 7701537808-FBDRL (UL-only)"
+tier = "tier_a"
+provenance_tier = "tier_a"
+license = "Open Data Russia (Federal Law 8-FZ)"
+attribution_required = true
+attribution_text = "Рособрнадзор (7701537808-FBDRL), открытые данные согласно 8-ФЗ от 09.02.2009."
+eval_only = true
+origin = "real_ru_gov_open_data"
+fetch_kind = "portal_discovery"
+url = "https://obrnadzor.gov.ru/opendata/7701537808-FBDRL/"
+pin = "7701537808-FBDRL"
+commit = ""
+sha256 = ""
+snapshot_date = "2025-01-01"
+trust_remote_code = false
+allow_as_injection_host = false
+ru_ul_only = true
+xml_passport_required = true
+tls_verify = true
+exclude_entity_types = ["IP", "FL"]
+schema_scope_mode = "whitelist"
+schema_scope = [
+  "ru.education_license",
+  "ru.inn.10",
+  "ru.ogrn",
+]
+notes = "Portal discovery or explicit --passport-url <meta.xml>; strictly UL-only, requires valid TLS or --ru-ca-bundle."
+
+[[sources]]
+id = "doclaynet"
+name = "DS4SD DocLayNet (DocLayNet_extra.zip)"
+tier = "tier_a"
+provenance_tier = "tier_a"
+license = "CDLA-Permissive-1.0"
+eval_only = true
+origin = "real_pdf_documents"
+fetch_kind = "hf_file"
+hf_dataset = "ds4sd/DocLayNet"
+url = "https://huggingface.co/datasets/ds4sd/DocLayNet"
+pin = "DocLayNet_extra.zip"
+pinned_filename = "DocLayNet_extra.zip"
+commit = "main"
+sha256 = ""
+snapshot_date = "2025-01-01"
+trust_remote_code = false
+allow_as_injection_host = false
+schema_scope_mode = "binary_parse_only"
+schema_scope = ["boundary2_binary"]
+notes = "Strictly pin DocLayNet_extra.zip (~7.5 GiB PDF+JSON) for Boundary 2 binary stress."
+
+[[sources]]
+id = "cuad"
+name = "CUAD Legal Contracts"
+tier = "tier_a"
+provenance_tier = "tier_a"
+license = "CC-BY-4.0"
+attribution_required = true
+attribution_text = "The Atticus Project CUAD (CC-BY-4.0)."
+eval_only = true
+origin = "real_legal_contracts"
+fetch_kind = "github_tarball"
+url = "https://github.com/TheAtticusProject/cuad"
+pin = "v1"
+commit = "main"
+sha256 = ""
+snapshot_date = "2025-01-01"
+trust_remote_code = false
+allow_as_injection_host = false
+schema_scope_mode = "whitelist"
+schema_scope = ["legal_contracts_noise"]
+notes = "510 SEC commercial legal contracts."
+
+[[sources]]
+id = "spamassassin"
+name = "Apache SpamAssassin Public Corpus"
+tier = "tier_a"
+provenance_tier = "tier_a"
+license = "Public Domain"
+eval_only = true
+origin = "real_raw_email_corpus"
+fetch_kind = "portal_discovery"
+url = "https://spamassassin.apache.org/old/publiccorpus/"
+pin = "publiccorpus-20030228"
+commit = ""
+sha256 = ""
+snapshot_date = "2003-02-28"
+trust_remote_code = false
+allow_as_injection_host = false
+fp_mib_excluded = true
+metrics_scope = ["parse", "speed", "skipped", "errored"]
+schema_scope_mode = "binary_parse_only"
+schema_scope = ["binary_parse_only"]
+notes = "Raw RFC822 .eml with unannotated real PII: evaluate parse/speed/Skipped/Errored ONLY, NEVER FP/MiB."
+
+[[sources]]
+id = "geonames"
+name = "GeoNames Gazetteer"
+tier = "tier_a"
+provenance_tier = "tier_a"
+license = "CC-BY-4.0"
+attribution_required = true
+attribution_text = "GeoNames (https://www.geonames.org/), licensed under CC-BY-4.0."
+eval_only = true
+origin = "real_geo_gazetteer"
+fetch_kind = "portal_discovery"
+url = "https://download.geonames.org/export/dump/"
+pin = "allCountries-latest"
+commit = ""
+sha256 = ""
+snapshot_date = "2025-01-01"
+trust_remote_code = false
+allow_as_injection_host = false
+schema_scope_mode = "whitelist"
+schema_scope = ["pii.geo_coords"]
+notes = "Real geographic coordinates for pii.geo_coords evaluation."
+
+[[sources]]
+id = "code_search_net_mit"
+name = "PiotrSty CodeSearchNet MIT"
+tier = "tier_a"
+provenance_tier = "tier_a"
+license = "MIT"
+eval_only = true
+origin = "real_oss_code"
+fetch_kind = "hf_dataset"
+hf_dataset = "PiotrSty/code-search-net-mit"
+url = "https://huggingface.co/datasets/PiotrSty/code-search-net-mit"
+pin = "main-parquet"
+commit = "main"
+sha256 = ""
+snapshot_date = "2025-01-01"
+trust_remote_code = false
+allow_as_injection_host = false
+schema_scope_mode = "exclude_out_of_schema"
+schema_scope = ["*"]
+out_of_schema_candidates = [
+  "pii.email",
+  "auth.*",
+  "it.hash.*",
+  "net.*",
+  "secret.*",
+]
+notes = "Ungated HF Parquet (311k MIT rows); never used as injection host."
+
+[[sources]]
+id = "oss_tarballs"
+name = "Pinned Permissive OSS GitHub Tarballs"
+tier = "tier_a"
+provenance_tier = "tier_a"
+license = "MIT / Apache-2.0 / BSD-3-Clause"
+eval_only = true
+origin = "real_oss_code"
+fetch_kind = "github_tarball_bundle"
+url = "https://github.com/serde-rs/serde"
+pin = "oss-tarballs-bundle-v1"
+commit = "v1.0.217"
+sha256 = ""
+snapshot_date = "2025-01-01"
+trust_remote_code = false
+allow_as_injection_host = false
+schema_scope_mode = "exclude_out_of_schema"
+schema_scope = ["*"]
+out_of_schema_candidates = [
+  "pii.email",
+  "auth.*",
+  "it.hash.*",
+  "net.*",
+  "secret.*",
+]
+tarballs = [
+  { repo = "serde-rs/serde", license = "MIT OR Apache-2.0", language = "Rust", pin = "v1.0.217", commit = "v1.0.217", sha256 = "", url = "https://github.com/serde-rs/serde/archive/refs/tags/v1.0.217.tar.gz" },
+  { repo = "BurntSushi/ripgrep", license = "MIT", language = "Rust", pin = "14.1.1", commit = "14.1.1", sha256 = "", url = "https://github.com/BurntSushi/ripgrep/archive/refs/tags/14.1.1.tar.gz" },
+  { repo = "pallets/flask", license = "BSD-3-Clause", language = "Python", pin = "3.1.0", commit = "3.1.0", sha256 = "", url = "https://github.com/pallets/flask/archive/refs/tags/3.1.0.tar.gz" },
+  { repo = "encode/httpx", license = "BSD-3-Clause", language = "Python", pin = "0.28.1", commit = "0.28.1", sha256 = "", url = "https://github.com/encode/httpx/archive/refs/tags/0.28.1.tar.gz" },
+  { repo = "psf/requests", license = "Apache-2.0", language = "Python", pin = "v2.32.3", commit = "v2.32.3", sha256 = "", url = "https://github.com/psf/requests/archive/refs/tags/v2.32.3.tar.gz" },
+  { repo = "colinhacks/zod", license = "MIT", language = "TypeScript", pin = "v3.24.2", commit = "v3.24.2", sha256 = "", url = "https://github.com/colinhacks/zod/archive/refs/tags/v3.24.2.tar.gz" },
+  { repo = "toml-lang/toml", license = "MIT", language = "TOML", pin = "1.0.0", commit = "1.0.0", sha256 = "", url = "https://github.com/toml-lang/toml/archive/refs/tags/1.0.0.tar.gz" },
+]
+notes = "7 pinned permissive OSS tarballs (Rust/Python/TS/TOML); never used as injection host."
+
+[[sources]]
+id = "hivetrace_pii_bench"
+name = "Hivetrace PII Bench"
+tier = "tier_a"
+provenance_tier = "tier_a"
+license = "Apache-2.0"
+eval_only = true
+origin = "valid_synthetic"
+fetch_kind = "hf_dataset"
+hf_dataset = "hivetrace/pii-bench"
+url = "https://huggingface.co/datasets/hivetrace/pii-bench"
+pin = "main"
+commit = "main"
+sha256 = ""
+snapshot_date = "2025-01-01"
+trust_remote_code = false
+allow_as_injection_host = false
+schema_scope_mode = "whitelist"
+schema_scope = [
+  "ru.full_name",
+  "ru.phone",
+  "ru.passport",
+  "ru.inn.10",
+  "ru.inn.12",
+  "ru.snils",
+  "ru.address",
+  "ru.birth_date",
+  "ru.bank_account",
+  "card.pan",
+  "pii.email",
+]
+notes = "Only allowed external synthetic corpus (origin=valid_synthetic); strictly eval_only side-bench."
+
+# ============================================================================
+# TIER B: Restricted / Gated / Non-Permissive (Requires --allow-restricted)
+# ============================================================================
+
+[[sources]]
+id = "secretbench"
+name = "SecretBench"
+tier = "tier_b"
+provenance_tier = "tier_b"
+license = "Restricted (DPA / Research Access)"
+eval_only = true
+restricted = true
+origin = "real_secrets_benchmark"
+fetch_kind = "manual_restricted"
+url = "https://github.com/setu1421/SecretBench"
+pin = "dpa-manual"
+commit = ""
+sha256 = ""
+snapshot_date = "2025-01-01"
+trust_remote_code = false
+allow_as_injection_host = false
+schema_scope_mode = "whitelist"
+schema_scope = ["secret.*", "auth.*", "it.pem_certificate"]
+
+[[sources]]
+id = "fpsecretbench"
+name = "FPSecretBench"
+tier = "tier_b"
+provenance_tier = "tier_b"
+license = "Restricted (DPA / Research Access)"
+eval_only = true
+restricted = true
+origin = "real_secrets_fp_benchmark"
+fetch_kind = "manual_restricted"
+url = "https://github.com/setu1421/FPSecretBench"
+pin = "dpa-manual"
+commit = ""
+sha256 = ""
+snapshot_date = "2025-01-01"
+trust_remote_code = false
+allow_as_injection_host = false
+schema_scope_mode = "whitelist"
+schema_scope = ["secret.*", "auth.*"]
+
+[[sources]]
+id = "bigcode_pii"
+name = "BigCode PII Dataset"
+tier = "tier_b"
+provenance_tier = "tier_b"
+license = "BigCode OpenRAIL-M / Gated Terms of Use"
+eval_only = true
+restricted = true
+origin = "real_code_manual_pii"
+fetch_kind = "hf_dataset"
+hf_dataset = "bigcode/bigcode-pii-dataset"
+url = "https://huggingface.co/datasets/bigcode/bigcode-pii-dataset"
+pin = "main"
+commit = "main"
+sha256 = ""
+snapshot_date = "2025-01-01"
+trust_remote_code = false
+allow_as_injection_host = false
+schema_scope_mode = "whitelist"
+schema_scope = ["pii.email", "us.full_name", "ru.full_name", "auth.*", "secret.*", "net.*"]
+
+[[sources]]
+id = "the_stack_smol"
+name = "BigCode The Stack Smol"
+tier = "tier_b"
+provenance_tier = "tier_b"
+license = "Gated Auto Terms of Use / Mixed OSS"
+eval_only = true
+restricted = true
+origin = "real_oss_code"
+fetch_kind = "hf_dataset"
+hf_dataset = "bigcode/the-stack-smol"
+url = "https://huggingface.co/datasets/bigcode/the-stack-smol"
+pin = "main"
+commit = "main"
+sha256 = ""
+snapshot_date = "2025-01-01"
+trust_remote_code = false
+allow_as_injection_host = false
+schema_scope_mode = "exclude_out_of_schema"
+schema_scope = ["*"]
+out_of_schema_candidates = ["pii.email", "auth.*", "it.hash.*", "net.*", "secret.*"]
+
+[[sources]]
+id = "loghub"
+name = "LogPAI Loghub"
+tier = "tier_b"
+provenance_tier = "tier_b"
+license = "Academic / Research Use"
+eval_only = true
+restricted = true
+origin = "real_system_logs"
+fetch_kind = "github_tarball"
+url = "https://github.com/logpai/loghub"
+pin = "master"
+commit = "master"
+sha256 = ""
+snapshot_date = "2025-01-01"
+trust_remote_code = false
+allow_as_injection_host = false
+schema_scope_mode = "whitelist"
+schema_scope = ["net.*", "auth.*", "pii.email"]
+
+[[sources]]
+id = "cluener2020"
+name = "CLUEbenchmark CLUENER2020"
+tier = "tier_b"
+provenance_tier = "tier_b"
+license = "Unspecified / No Standard LICENSE"
+eval_only = true
+restricted = true
+origin = "real_zh_ner"
+fetch_kind = "github_tarball"
+url = "https://github.com/CLUEbenchmark/CLUENER2020"
+pin = "master"
+commit = "master"
+sha256 = ""
+snapshot_date = "2025-01-01"
+trust_remote_code = false
+allow_as_injection_host = false
+schema_scope_mode = "whitelist"
+schema_scope = ["PER", "ORG", "LOC", "ADDRESS", "NAME"]
+
+[[sources]]
+id = "rurebus"
+name = "RuREBus Russian Business NER"
+tier = "tier_b"
+provenance_tier = "tier_b"
+license = "Non-Standard / Unspecified"
+eval_only = true
+restricted = true
+origin = "real_ru_business_ner"
+fetch_kind = "github_tarball"
+url = "https://github.com/dialogue-evaluation/RuREBus"
+pin = "master"
+commit = "master"
+sha256 = ""
+snapshot_date = "2025-01-01"
+trust_remote_code = false
+allow_as_injection_host = false
+schema_scope_mode = "whitelist"
+schema_scope = ["ORG", "PER", "LOC", "NUM", "DATE"]
+
+[[sources]]
+id = "wikipedia"
+name = "Wikimedia Wikipedia Dumps (RU/EN/ZH)"
+tier = "tier_b"
+provenance_tier = "tier_b"
+license = "CC-BY-SA-4.0"
+attribution_required = true
+attribution_text = "Wikimedia Wikipedia contributors (CC-BY-SA-4.0)."
+eval_only = true
+restricted = true
+origin = "real_encyclopedia_text"
+fetch_kind = "portal_discovery"
+url = "https://dumps.wikimedia.org/"
+pin = "latest-pages-articles"
+commit = ""
+sha256 = ""
+snapshot_date = "2025-01-01"
+trust_remote_code = false
+allow_as_injection_host = false
+schema_scope_mode = "noise_only"
+schema_scope = []
+
+# ============================================================================
+# TIER C: Local BYOD Corpus (Zero Network, Read-Only Local Eval)
+# ============================================================================
+
+[[sources]]
+id = "local_corpus"
+name = "Local BYOD Corpus"
+tier = "tier_c"
+provenance_tier = "tier_c"
+license = "Local BYOD (User-Owned)"
+eval_only = true
+offline = true
+origin = "local_byod"
+fetch_kind = "local_path"
+url = "local://byod"
+pin = "local-byod"
+commit = ""
+sha256 = ""
+snapshot_date = "runtime"
+trust_remote_code = false
+allow_as_injection_host = false
+schema_scope_mode = "byod_local"
+schema_scope = ["byod_local"]
+notes = "Evaluated strictly locally via --local-corpus <path> with 0 network calls."
