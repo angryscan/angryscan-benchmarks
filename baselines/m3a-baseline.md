@@ -4,9 +4,10 @@ Sanitized deterministic baseline report (zero raw PII, zero secrets, zero local 
 
 ## Reproducibility Metadata
 
-- `angryscan_git_sha`: `4920460b7a20a7b129824494144a77afd07f7a033b0407cb7f233fd5df67d20e`
+- `angryscan_git_sha`: `bb1b0c2bcd4bf4dd82e77483f868ef3c5f90f126320d852d1c1c7e955453feb1`
 - `angryscan_detectors_git_sha`: `284805447fb6deba1b93324a4e12452dfef06ab7a2dd192ccbaca1616166a3c3`
-- `benchmark_git_sha`: `f2cdf6a564992d7a96681b1191f0bc7e34826a6e205097ef0ec6e2604dc36acc`
+- `angryscan_plugins_git_sha`: `033fb85cf617aa453c64b4b98811c5c37001e1ff43095f82bfcf2eb293c89847`
+- `benchmark_git_sha`: `45256bf601c56fcb0e85f9f64bdda60d4ec61ca40b0f343747d90a254847648f`
 - `python_env_lock_sha256` (`stdlib` / CI): `stdlib-only`
 - `python_env_lock_sha256` (`.venv` `real_writers`): `a0078bfb539b40f7de235dd03dcd29feaa9dd6c85588329d9a56f56bd8a5ad4f`
 - Signed `.adspack` count: `8` (`min_engine_abi = 1`; SHA-256 pins recorded in `m3a-baseline.json`)
@@ -50,11 +51,11 @@ Sanitized deterministic baseline report (zero raw PII, zero secrets, zero local 
 | `real_writers_venv` | `high_recall` | `official_plugins` | 0.0000 / 0.0000 / 0.0000 | 1.0000 | 0.0000 | enabled=True consistent=True objs=5 |
 | `real_writers_venv` | `high_recall` | `future_plugin_ocr` | 0.0000 / 0.0000 / 0.0000 | 1.0000 | 0.0000 | enabled=True consistent=True objs=5 |
 | `real_writers_venv_with_plugins` | `balanced` | `builtin` | 0.9461 / 0.6308 / 0.7569 | 0.6308 | 210.2749 | enabled=True consistent=True objs=7 |
-| `real_writers_venv_with_plugins` | `balanced` | `official_plugins` | 0.9216 / 0.5802 / 0.7121 | 0.5802 | 349.4089 | enabled=True consistent=True objs=7 |
-| `real_writers_venv_with_plugins` | `balanced` | `future_plugin_ocr` | 0.0000 / 0.0000 / 0.0000 | 0.0000 | 0.0000 | enabled=True consistent=True objs=7 |
+| `real_writers_venv_with_plugins` | `balanced` | `official_plugins` | 0.9204 / 0.6420 / 0.7564 | 0.6420 | 393.0850 | enabled=True consistent=True objs=7 |
+| `real_writers_venv_with_plugins` | `balanced` | `future_plugin_ocr` | 0.0000 / 0.0000 / 0.0000 | 1.0000 | 0.0000 | enabled=True consistent=True objs=7 |
 | `real_writers_venv_with_plugins` | `high_recall` | `builtin` | 0.9348 / 0.7265 / 0.8176 | 0.7265 | 296.5415 | enabled=True consistent=True objs=7 |
-| `real_writers_venv_with_plugins` | `high_recall` | `official_plugins` | 0.9079 / 0.6389 / 0.7500 | 0.6389 | 458.5991 | enabled=True consistent=True objs=7 |
-| `real_writers_venv_with_plugins` | `high_recall` | `future_plugin_ocr` | 0.0000 / 0.0000 / 0.0000 | 0.0000 | 0.0000 | enabled=True consistent=True objs=7 |
+| `real_writers_venv_with_plugins` | `high_recall` | `official_plugins` | 0.9084 / 0.7037 / 0.7930 | 0.7037 | 502.2752 | enabled=True consistent=True objs=7 |
+| `real_writers_venv_with_plugins` | `high_recall` | `future_plugin_ocr` | 0.0000 / 0.0000 / 0.0000 | 1.0000 | 0.0000 | enabled=True consistent=True objs=7 |
 | `stdlib_stress` | `balanced` | `builtin` | 0.9566 / 0.6670 / 0.7860 | 0.6670 | 115.6700 | enabled=True consistent=True objs=9 |
 | `stdlib_stress` | `balanced` | `official_plugins` | 0.0000 / 0.0000 / 0.0000 | 1.0000 | 0.0000 | enabled=True consistent=True objs=9 |
 | `stdlib_stress` | `balanced` | `future_plugin_ocr` | 0.0000 / 0.0000 / 0.0000 | 1.0000 | 0.0000 | enabled=True consistent=True objs=9 |
@@ -62,11 +63,11 @@ Sanitized deterministic baseline report (zero raw PII, zero secrets, zero local 
 | `stdlib_stress` | `high_recall` | `official_plugins` | 0.0000 / 0.0000 / 0.0000 | 1.0000 | 0.0000 | enabled=True consistent=True objs=9 |
 | `stdlib_stress` | `high_recall` | `future_plugin_ocr` | 0.0000 / 0.0000 / 0.0000 | 1.0000 | 0.0000 | enabled=True consistent=True objs=9 |
 | `stdlib_stress_with_plugins` | `balanced` | `builtin` | 0.9566 / 0.6670 / 0.7860 | 0.6670 | 115.6700 | enabled=True consistent=True objs=12 |
-| `stdlib_stress_with_plugins` | `balanced` | `official_plugins` | 0.9431 / 0.4880 / 0.6432 | 0.4880 | 130.4250 | enabled=True consistent=True objs=12 |
-| `stdlib_stress_with_plugins` | `balanced` | `future_plugin_ocr` | 0.0000 / 0.0000 / 0.0000 | 0.0000 | 0.0000 | enabled=True consistent=True objs=12 |
+| `stdlib_stress_with_plugins` | `balanced` | `official_plugins` | 0.9468 / 0.6225 / 0.7511 | 0.6225 | 154.8797 | enabled=True consistent=True objs=12 |
+| `stdlib_stress_with_plugins` | `balanced` | `future_plugin_ocr` | 0.0000 / 0.0000 / 0.0000 | 1.0000 | 0.0000 | enabled=True consistent=True objs=12 |
 | `stdlib_stress_with_plugins` | `high_recall` | `builtin` | 0.9429 / 0.7547 / 0.8384 | 0.7547 | 174.5197 | enabled=True consistent=True objs=12 |
-| `stdlib_stress_with_plugins` | `high_recall` | `official_plugins` | 0.9264 / 0.5562 / 0.6951 | 0.5562 | 195.6375 | enabled=True consistent=True objs=12 |
-| `stdlib_stress_with_plugins` | `high_recall` | `future_plugin_ocr` | 0.0000 / 0.0000 / 0.0000 | 0.0000 | 0.0000 | enabled=True consistent=True objs=12 |
+| `stdlib_stress_with_plugins` | `high_recall` | `official_plugins` | 0.9308 / 0.7182 / 0.8108 | 0.7182 | 236.3953 | enabled=True consistent=True objs=12 |
+| `stdlib_stress_with_plugins` | `high_recall` | `future_plugin_ocr` | 0.0000 / 0.0000 / 0.0000 | 1.0000 | 0.0000 | enabled=True consistent=True objs=12 |
 
 ## 3. Comparison Table (`M2.5f -> M3a`)
 
@@ -88,10 +89,10 @@ Sanitized deterministic baseline report (zero raw PII, zero secrets, zero local 
 | B2 `real_writers_venv` | `high_recall/official_plugins` (vs `future_plugin`) | 0.2063 | 0.0000 | -0.2063 | 0.1171 | 0.0000 | -0.1171 |
 | B2 `real_writers_venv` | `high_recall/future_plugin_ocr` (vs `future_plugin`) | 0.2063 | 0.0000 | -0.2063 | 0.1171 | 0.0000 | -0.1171 |
 | B2 `real_writers_venv_with_plugins` | `balanced/builtin` | 0.7569 | 0.7569 | +0.0000 | 0.6308 | 0.6308 | +0.0000 |
-| B2 `real_writers_venv_with_plugins` | `balanced/official_plugins` (vs `future_plugin`) | 0.1825 | 0.7121 | +0.5296 | 0.1021 | 0.5802 | +0.4781 |
+| B2 `real_writers_venv_with_plugins` | `balanced/official_plugins` (vs `future_plugin`) | 0.1825 | 0.7564 | +0.5738 | 0.1021 | 0.6420 | +0.5399 |
 | B2 `real_writers_venv_with_plugins` | `balanced/future_plugin_ocr` (vs `future_plugin`) | 0.1825 | 0.0000 | -0.1825 | 0.1021 | 0.0000 | -0.1021 |
 | B2 `real_writers_venv_with_plugins` | `high_recall/builtin` | 0.8176 | 0.8176 | +0.0000 | 0.7265 | 0.7265 | +0.0000 |
-| B2 `real_writers_venv_with_plugins` | `high_recall/official_plugins` (vs `future_plugin`) | 0.2063 | 0.7500 | +0.5437 | 0.1171 | 0.6389 | +0.5218 |
+| B2 `real_writers_venv_with_plugins` | `high_recall/official_plugins` (vs `future_plugin`) | 0.2063 | 0.7930 | +0.5867 | 0.1171 | 0.7037 | +0.5866 |
 | B2 `real_writers_venv_with_plugins` | `high_recall/future_plugin_ocr` (vs `future_plugin`) | 0.2063 | 0.0000 | -0.2063 | 0.1171 | 0.0000 | -0.1171 |
 | B2 `stdlib_stress` | `balanced/builtin` | 0.7861 | 0.7860 | -0.0001 | 0.6661 | 0.6670 | +0.0010 |
 | B2 `stdlib_stress` | `balanced/official_plugins` (vs `future_plugin`) | 0.2859 | 0.0000 | -0.2859 | 0.1707 | 0.0000 | -0.1707 |
@@ -100,10 +101,10 @@ Sanitized deterministic baseline report (zero raw PII, zero secrets, zero local 
 | B2 `stdlib_stress` | `high_recall/official_plugins` (vs `future_plugin`) | 0.3219 | 0.0000 | -0.3219 | 0.1978 | 0.0000 | -0.1978 |
 | B2 `stdlib_stress` | `high_recall/future_plugin_ocr` (vs `future_plugin`) | 0.3219 | 0.0000 | -0.3219 | 0.1978 | 0.0000 | -0.1978 |
 | B2 `stdlib_stress_with_plugins` | `balanced/builtin` | 0.7861 | 0.7860 | -0.0001 | 0.6661 | 0.6670 | +0.0010 |
-| B2 `stdlib_stress_with_plugins` | `balanced/official_plugins` (vs `future_plugin`) | 0.2859 | 0.6432 | +0.3573 | 0.1707 | 0.4880 | +0.3173 |
+| B2 `stdlib_stress_with_plugins` | `balanced/official_plugins` (vs `future_plugin`) | 0.2859 | 0.7511 | +0.4652 | 0.1707 | 0.6225 | +0.4518 |
 | B2 `stdlib_stress_with_plugins` | `balanced/future_plugin_ocr` (vs `future_plugin`) | 0.2859 | 0.0000 | -0.2859 | 0.1707 | 0.0000 | -0.1707 |
 | B2 `stdlib_stress_with_plugins` | `high_recall/builtin` | 0.8385 | 0.8384 | -0.0002 | 0.7534 | 0.7547 | +0.0012 |
-| B2 `stdlib_stress_with_plugins` | `high_recall/official_plugins` (vs `future_plugin`) | 0.3219 | 0.6951 | +0.3732 | 0.1978 | 0.5562 | +0.3584 |
+| B2 `stdlib_stress_with_plugins` | `high_recall/official_plugins` (vs `future_plugin`) | 0.3219 | 0.8108 | +0.4890 | 0.1978 | 0.7182 | +0.5204 |
 | B2 `stdlib_stress_with_plugins` | `high_recall/future_plugin_ocr` (vs `future_plugin`) | 0.3219 | 0.0000 | -0.3219 | 0.1978 | 0.0000 | -0.1978 |
 
 ### Tier Denominator & Fixture Notes
@@ -115,5 +116,5 @@ Sanitized deterministic baseline report (zero raw PII, zero secrets, zero local 
 ## Notes
 
 - DocLayNet (~7.5 GiB) and SpamAssassin external binary runs are covered by protected Tier A/C mode.
-- All 4 Boundary 2 runs (`stdlib_stress`, `stdlib_stress_with_plugins`, `real_writers_venv`, `real_writers_venv_with_plugins`) were executed with `--check-reveal` (`enabled=True`, `consistent=True`, `verified_findings`: `518`, `706`, `334`, `462` respectively; covering `7z`, `eml`, `mbox`, `rtf`, `ole2`, `pdf_complex`, `sqlite`, `parquet`) and `--object-telemetry`.
-- `official_plugins` End-to-End F1 jumps from `0.0000` (without plugins) to `0.6432`/`0.6951` (`stdlib_stress_with_plugins`, `balanced`/`high_recall`) and `0.7121`/`0.7500` (`real_writers_venv_with_plugins`, `balanced`/`high_recall`).
+- All 4 Boundary 2 runs (`stdlib_stress`, `stdlib_stress_with_plugins`, `real_writers_venv`, `real_writers_venv_with_plugins`) were executed with `--check-reveal` (`enabled=True`, `consistent=True`, `verified_findings`: `518`, `747`, `334`, `484` respectively; covering `7z`, `eml`, `mbox`, `rtf`, `ole2`, `pdf_complex`, `sqlite`, `parquet`) and `--object-telemetry`.
+- `official_plugins` End-to-End F1 jumps from `0.0000` (without plugins) to `0.7511`/`0.8108` (`stdlib_stress_with_plugins`, `balanced`/`high_recall`) and `0.7564`/`0.7930` (`real_writers_venv_with_plugins`, `balanced`/`high_recall`), and `future_plugin_ocr` cleanly escalates/skips all image-only `pdf_scanned` alongside `png`/`tiff` (`Attempted-Only R = 1.0000`).
