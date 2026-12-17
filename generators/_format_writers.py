@@ -12,8 +12,8 @@ Provides deterministic writers for:
 - Email, rich text, ebooks, images (`eml`, `mbox`, `rtf`, `epub`, `png`, `tiff`) via stdlib
   plus optional `Pillow`.
 - Archives & escalation markers (`zip`, `tar`, `gz`, `tgz`, `bz2`, `tbz2`, `zst`, `tzst` with
-  Python >= 3.14 `compression.zstd` and pure-stdlib RFC 8878 `Raw_Block` fallback, plus
-  synthetic CFBF `ole2`).
+  Python >= 3.14 `compression.zstd` and pure-stdlib RFC 8878 `Raw_Block` fallback, pure-stdlib
+  `lzma` `7z`, plus valid CFBF v3 + Word97 `ole2`).
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ import html
 import importlib
 import io
 import json
+import lzma
 import shutil
 import sqlite3
 import struct
@@ -43,8 +44,11 @@ FIXED_ZIP_TIME: tuple[int, int, int, int, int, int] = (2025, 1, 1, 0, 0, 0)
 FIXED_UNIX_MTIME: int = 1735689600  # 2025-01-01T00:00:00Z
 OLE2_MAGIC: bytes = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1"
 ZSTD_MAGIC: bytes = b"\x28\xB5\x2F\xFD"
+SEVENZ_MAGIC: bytes = b"\x37\x7A\xBC\xAF\x27\x1C"
 
 _ZSTD_MAX_RAW_BLOCK_BYTES: int = 128 * 1024  # RFC 8878 §3.1.1.2
+_SEVENZ_LZMA2_DICT_SIZE: int = 1 << 20  # 1 MiB
+_SEVENZ_LZMA2_PROP_BYTE: int = 16  # (2 | (16 & 1)) << (16 // 2 + 11) == 2 << 19 == 1 MiB
 
 
 class MissingToolError(RuntimeError):
@@ -160,6 +164,139 @@ def build_gzip_bytes(data: bytes) -> bytes:
 def build_bzip2_bytes(data: bytes) -> bytes:
     """Compress deterministically with bzip2."""
     return bz2.compress(data, compresslevel=6)
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python stdlib 7z (v0.4, LZMA2 via `lzma.FORMAT_RAW`)
+# ---------------------------------------------------------------------------
+
+
+def _encode_7z_uint64(n: int) -> bytes:
+    """Encode a non-negative integer using the 7z variable-length UINT64 encoding."""
+    if n < 0:
+        raise ValueError(f"7z UINT64 must be non-negative, got {n}")
+    if n < 0x80:
+        return bytes([n])
+    for num_extra in range(1, 8):
+        if n < (1 << (7 * (num_extra + 1))):
+            prefix = (0xFF << (8 - num_extra)) & 0xFF
+            first = prefix | (n >> (8 * num_extra))
+            rest = (n & ((1 << (8 * num_extra)) - 1)).to_bytes(num_extra, "little")
+            return bytes([first]) + rest
+    return b"\xFF" + n.to_bytes(8, "little")
+
+
+def _pack_7z_bitset(bits: list[bool]) -> bytes:
+    """Pack booleans into MSB-first bytes as required by 7z `kEmptyStream`/`kEmptyFile`."""
+    out = bytearray((len(bits) + 7) // 8)
+    for idx, flag in enumerate(bits):
+        if flag:
+            out[idx // 8] |= 1 << (7 - (idx % 8))
+    return bytes(out)
+
+
+def build_7z_stdlib(entries: list[tuple[str, bytes]]) -> bytes:
+    """Build a valid deterministic `.7z` (v0.4) archive using Python stdlib `lzma` (LZMA2).
+
+    Supports regular files, empty files, and directories (names ending with `/`).
+    Zero external CLI tools and zero third-party packages.
+    """
+    norm_entries: list[tuple[str, bytes, bool]] = []
+    for raw_name, data in entries:
+        is_dir = raw_name.endswith("/")
+        clean_name = raw_name.rstrip("/") if is_dir else raw_name
+        norm_entries.append((clean_name, b"" if is_dir else data, is_dir))
+
+    non_empty_files = [(name, data) for name, data, is_dir in norm_entries if not is_dir and len(data) > 0]
+    empty_stream_flags = [is_dir or len(data) == 0 for _, data, is_dir in norm_entries]
+    empty_file_flags = [not is_dir for _, data, is_dir in norm_entries if is_dir or len(data) == 0]
+
+    packed_data = b""
+    header = bytearray()
+    header.append(0x01)  # kHeader
+
+    if non_empty_files:
+        solid_raw = b"".join(data for _, data in non_empty_files)
+        packed_data = lzma.compress(
+            solid_raw,
+            format=lzma.FORMAT_RAW,
+            filters=[{"id": lzma.FILTER_LZMA2, "dict_size": _SEVENZ_LZMA2_DICT_SIZE}],
+        )
+
+        # MainStreamsInfo (0x04)
+        header.append(0x04)
+
+        # PackInfo (0x06)
+        header.append(0x06)
+        header.extend(_encode_7z_uint64(0))  # PackPos = 0
+        header.extend(_encode_7z_uint64(1))  # NumPackStreams = 1
+        header.append(0x09)  # kSize
+        header.extend(_encode_7z_uint64(len(packed_data)))
+        header.append(0x00)  # kEnd (PackInfo)
+
+        # UnPackInfo (0x07)
+        header.append(0x07)
+        header.append(0x0B)  # kFolder
+        header.extend(_encode_7z_uint64(1))  # NumFolders = 1
+        header.append(0x00)  # External = 0
+        # Folder 0: 1 coder (LZMA2: codec_id=[0x21], 1-byte dict_size property)
+        header.extend(_encode_7z_uint64(1))  # NumCoders = 1
+        header.append(0x21)  # flags: id_size=1 | HasAttributes (0x20)
+        header.append(0x21)  # CodecID = LZMA2
+        header.extend(_encode_7z_uint64(1))  # PropertiesSize = 1
+        header.append(_SEVENZ_LZMA2_PROP_BYTE)  # LZMA2 dict_size property byte
+        header.append(0x0C)  # kCodersUnPackSize
+        header.extend(_encode_7z_uint64(len(solid_raw)))
+        header.append(0x00)  # kEnd (UnPackInfo)
+
+        # SubStreamsInfo (0x08)
+        header.append(0x08)
+        if len(non_empty_files) > 1:
+            header.append(0x0D)  # kNumUnPackStream
+            header.extend(_encode_7z_uint64(len(non_empty_files)))
+            header.append(0x09)  # kSize (N-1 sizes; last inferred)
+            for _, data in non_empty_files[:-1]:
+                header.extend(_encode_7z_uint64(len(data)))
+        header.append(0x0A)  # kCRC
+        header.append(0x01)  # AllAreDefined = 1
+        for _, data in non_empty_files:
+            header.extend(struct.pack("<I", zlib.crc32(data) & 0xFFFFFFFF))
+        header.append(0x00)  # kEnd (SubStreamsInfo)
+
+        header.append(0x00)  # kEnd (MainStreamsInfo)
+
+    # FilesInfo (0x05)
+    header.append(0x05)
+    header.extend(_encode_7z_uint64(len(norm_entries)))
+
+    if any(empty_stream_flags):
+        empty_bits = _pack_7z_bitset(empty_stream_flags)
+        header.append(0x0E)  # kEmptyStream
+        header.extend(_encode_7z_uint64(len(empty_bits)))
+        header.extend(empty_bits)
+        if any(empty_file_flags):
+            ef_bits = _pack_7z_bitset(empty_file_flags)
+            header.append(0x0F)  # kEmptyFile
+            header.extend(_encode_7z_uint64(len(ef_bits)))
+            header.extend(ef_bits)
+
+    if norm_entries:
+        names_payload = bytearray(b"\x00")  # External = 0
+        for name, _, _ in norm_entries:
+            names_payload.extend((name + "\x00").encode("utf-16-le"))
+        header.append(0x11)  # kName
+        header.extend(_encode_7z_uint64(len(names_payload)))
+        header.extend(names_payload)
+
+    header.append(0x00)  # kEnd (FilesInfo)
+    header.append(0x00)  # kEnd (Header)
+
+    header_bytes = bytes(header)
+    next_header_crc = zlib.crc32(header_bytes) & 0xFFFFFFFF
+    start_header = struct.pack("<QQI", len(packed_data), len(header_bytes), next_header_crc)
+    start_header_crc = zlib.crc32(start_header) & 0xFFFFFFFF
+    sig_header = SEVENZ_MAGIC + b"\x00\x04" + struct.pack("<I", start_header_crc) + start_header
+    return sig_header + packed_data + header_bytes
 
 
 def encode_text_payload(text: str, encoding: str) -> bytes:
@@ -1438,49 +1575,137 @@ def build_parquet_real(
 
 
 def build_ole2_escalation_marker(payload_bytes: bytes) -> bytes:
-    """Build a synthetic unencrypted CFBF/OLE2 file starting with `D0 CF 11 E0 A1 B1 1A E1`."""
+    """Build a valid unencrypted CFBF v3 + Word97 FIB (`0xA5EC`) + `1Table` `Clx`/`PlcPcd` file.
+
+    - Valid CFBF v3 container (512B sectors, FAT sectors, streams padded >= 4096B to avoid MiniFAT,
+      Root Entry + `/WordDocument` + `/1Table` in valid CFBF directory RB-tree order).
+    - Minimal valid Word97 FIB (`wIdent = 0xA5EC`, `fWhichTblStm = 1` -> `1Table`, `fcClx`, `lcbClx`)
+      and `1Table` with `Clx` (`0x02` + `PlcPcd`) encoding `payload_bytes` (UTF-8 -> UTF-16LE) so
+      `ads-extractor-legacy-office` extracts the full document text while `builtin.ole2` still
+      escalates unencrypted OLE2 containers.
+    """
     sector_size = 512
-    # 512-byte CFBF Header
+    mini_cutoff = 4096
+    end_of_chain = 0xFFFFFFFE
+    free_sect = 0xFFFFFFFF
+    fat_sect = 0xFFFFFFFD
+    no_stream = 0xFFFFFFFF
+
+    text = payload_bytes.decode("utf-8", errors="replace")
+    text_utf16 = text.encode("utf-16-le")
+    char_count = len(text_utf16) // 2
+    text_offset = 512  # FIB occupies bytes 0..512
+
+    # Build 1Table Clx (0x02 Pcdt + lcb + PlcPcd with 1 UTF-16LE piece)
+    if char_count > 0:
+        # PlcPcd: 2 CPs (8 bytes) + 1 Pcd (8 bytes) = 16 bytes
+        plc_pcd = struct.pack("<IIHIH", 0, char_count, 0, text_offset, 0)
+        clx_bytes = b"\x02" + struct.pack("<I", len(plc_pcd)) + plc_pcd
+    else:
+        clx_bytes = b""
+
+    # Build WordDocument stream (FIB + UTF-16LE text, padded >= 4096 bytes)
+    fib = bytearray(text_offset)
+    struct.pack_into("<H", fib, 0, 0xA5EC)  # wIdent = Word97
+    struct.pack_into("<H", fib, 2, 0x00C1)  # nFib = Word97
+    struct.pack_into("<H", fib, 10, 0x0200)  # flags: fWhichTblStm=1 (1Table), fEncrypted=0
+    struct.pack_into("<I", fib, 0x01A2, 0)  # fcClx = 0
+    struct.pack_into("<I", fib, 0x01A6, len(clx_bytes))  # lcbClx
+
+    word_raw = bytes(fib) + text_utf16
+    word_stream_len = max(len(word_raw), mini_cutoff)
+    word_padded_len = ((word_stream_len + sector_size - 1) // sector_size) * sector_size
+    word_sectors_data = word_raw + (b"\x00" * (word_padded_len - len(word_raw)))
+    word_sector_count = word_padded_len // sector_size
+
+    table_stream_len = max(len(clx_bytes), mini_cutoff)
+    table_padded_len = ((table_stream_len + sector_size - 1) // sector_size) * sector_size
+    table_sectors_data = clx_bytes + (b"\x00" * (table_padded_len - len(clx_bytes)))
+    table_sector_count = table_padded_len // sector_size
+
+    # Sector allocation:
+    # 0: Directory sector
+    # 1 .. 1 + word_sector_count - 1: WordDocument
+    # table_start .. table_start + table_sector_count - 1: 1Table
+    # fat_start .. fat_start + num_fat_sectors - 1: FAT sectors
+    dir_sector = 0
+    word_start = 1
+    table_start = word_start + word_sector_count
+    fat_start = table_start + table_sector_count
+
+    entries_per_fat = sector_size // 4  # 128
+    num_fat_sectors = 1
+    while num_fat_sectors * entries_per_fat < fat_start + num_fat_sectors:
+        num_fat_sectors += 1
+    if num_fat_sectors > 109:
+        raise ValueError(f"OLE2 payload too large for 109 DIFAT header slots ({num_fat_sectors} FAT sectors)")
+
+    # Build FAT table
+    fat_entries = [free_sect] * (num_fat_sectors * entries_per_fat)
+    fat_entries[dir_sector] = end_of_chain
+    for i in range(word_sector_count):
+        s = word_start + i
+        fat_entries[s] = (s + 1) if (i + 1 < word_sector_count) else end_of_chain
+    for i in range(table_sector_count):
+        s = table_start + i
+        fat_entries[s] = (s + 1) if (i + 1 < table_sector_count) else end_of_chain
+    for i in range(num_fat_sectors):
+        fat_entries[fat_start + i] = fat_sect
+    fat_bytes = struct.pack(f"<{len(fat_entries)}I", *fat_entries)
+
+    # 512-byte CFBF v3 Header
     hdr = bytearray(sector_size)
     hdr[0:8] = OLE2_MAGIC
-    struct.pack_into("<HHHH", hdr, 24, 0x003E, 0x0003, 0xFFFE, 0x0009)  # minor, major, byte order, sector shift=9
-    struct.pack_into("<H", hdr, 32, 0x0006)  # mini sector shift
-    # 44..76: num_fat=0, first_dir=0, tx_sig=0, mini_cutoff=4096, first_mini_fat=ENDOFCHAIN,
-    # num_mini_fat=0, first_difat=ENDOFCHAIN, num_difat=0
+    struct.pack_into("<HHHH", hdr, 24, 0x003E, 0x0003, 0xFFFE, 0x0009)  # minor, major=3, LE, sector_shift=9
+    struct.pack_into("<H", hdr, 32, 0x0006)  # mini_sector_shift=6
+    # 44..76: num_fat, first_dir, tx_sig, mini_cutoff, first_mini_fat, num_mini_fat, first_difat, num_difat
     struct.pack_into(
         "<IIIIIIII",
         hdr,
         44,
+        num_fat_sectors,
+        dir_sector,
         0,
+        mini_cutoff,
+        end_of_chain,
         0,
-        0,
-        0x00001000,
-        0xFFFFFFFE,
-        0,
-        0xFFFFFFFE,
+        end_of_chain,
         0,
     )
-    # 76..512: 109 DIFAT entries filled with FREESECT (0xFFFFFFFF)
-    struct.pack_into("<109I", hdr, 76, *([0xFFFFFFFF] * 109))
+    difat = [fat_start + i for i in range(num_fat_sectors)] + [free_sect] * (109 - num_fat_sectors)
+    struct.pack_into("<109I", hdr, 76, *difat)
 
-    # Sector 0 (Directory sector): Root Entry + WordDocument (no EncryptedPackage)
+    # Sector 0 (Directory sector):
+    # Entry 0: Root Entry (child=1)
+    # Entry 1: WordDocument (left=2 "1Table", right=NOSTREAM) -> CFBF order: len("1Table") < len("WordDocument")
+    # Entry 2: 1Table (leaf)
     dir_sec = bytearray(sector_size)
-    root_utf16 = "Root Entry\x00".encode("utf-16-le")
-    dir_sec[0 : len(root_utf16)] = root_utf16
-    struct.pack_into("<H", dir_sec, 64, len(root_utf16))
-    dir_sec[66] = 5  # Root Storage
 
-    stream_utf16 = "WordDocument\x00".encode("utf-16-le")
-    dir_sec[128 : 128 + len(stream_utf16)] = stream_utf16
-    struct.pack_into("<H", dir_sec, 128 + 64, len(stream_utf16))
-    dir_sec[128 + 66] = 2  # User Stream
-    struct.pack_into("<I", dir_sec, 128 + 116, 1)  # start sector = 1
-    struct.pack_into("<I", dir_sec, 128 + 120, len(payload_bytes))
+    def _write_dir_entry(
+        slot: int,
+        name: str,
+        obj_type: int,
+        color: int,
+        left: int,
+        right: int,
+        child: int,
+        start_sec: int,
+        size: int,
+    ) -> None:
+        base = slot * 128
+        name_utf16 = (name + "\x00").encode("utf-16-le")
+        dir_sec[base : base + len(name_utf16)] = name_utf16
+        struct.pack_into("<H", dir_sec, base + 64, len(name_utf16))
+        dir_sec[base + 66] = obj_type
+        dir_sec[base + 67] = color
+        struct.pack_into("<III", dir_sec, base + 68, left, right, child)
+        struct.pack_into("<II", dir_sec, base + 116, start_sec, size)
 
-    # Pad payload to sector boundary
-    pad_len = (-len(payload_bytes)) % sector_size
-    data_sec = payload_bytes + (b"\x00" * pad_len)
-    return bytes(hdr) + bytes(dir_sec) + data_sec
+    _write_dir_entry(0, "Root Entry", 5, 1, no_stream, no_stream, 1, end_of_chain, 0)
+    _write_dir_entry(1, "WordDocument", 2, 1, 2, no_stream, no_stream, word_start, word_stream_len)
+    _write_dir_entry(2, "1Table", 2, 0, no_stream, no_stream, no_stream, table_start, table_stream_len)
+
+    return bytes(hdr) + bytes(dir_sec) + word_sectors_data + table_sectors_data + fat_bytes
 
 
 def build_external_cli_bytes(
@@ -1490,9 +1715,9 @@ def build_external_cli_bytes(
     *,
     tool_finder: Callable[[str], str | None] | None = None,
 ) -> bytes:
-    """Generate `7z`, `rar`, `doc`, `xls`, `ppt` via external CLI or raise `MissingToolError`."""
+    """Generate `rar`, `doc`, `xls`, `ppt` via external CLI or raise `MissingToolError`."""
     finder = tool_finder or shutil.which
-    cli_map = {"7z": "7z", "rar": "rar", "doc": "soffice", "xls": "soffice", "ppt": "soffice"}
+    cli_map = {"rar": "rar", "doc": "soffice", "xls": "soffice", "ppt": "soffice"}
     if fmt not in cli_map:
         raise ValueError(f"Unsupported external CLI format: {fmt}")
     cli_name = cli_map[fmt]
@@ -1504,10 +1729,6 @@ def build_external_cli_bytes(
         tmp_dir = Path(tmp)
         src_path = tmp_dir / inner_name
         src_path.write_bytes(inner_bytes)
-        if fmt == "7z":
-            out_path = tmp_dir / "out.7z"
-            subprocess.run([cli_path, "a", "-t7z", str(out_path), str(src_path)], check=True, capture_output=True)
-            return out_path.read_bytes()
         if fmt == "rar":
             out_path = tmp_dir / "out.rar"
             subprocess.run([cli_path, "a", "-ep", str(out_path), str(src_path)], check=True, capture_output=True)
