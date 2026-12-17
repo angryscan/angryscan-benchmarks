@@ -25,6 +25,14 @@ _FORBIDDEN_RAW_PII_KEYS: frozenset[str] = frozenset(
     }
 )
 
+_B2_TIERS_ORDERED: tuple[str, ...] = ("builtin", "official_plugins", "future_plugin_ocr", "future_plugin")
+_PLUGIN_RUN_SUFFIXES: tuple[str, ...] = ("_with_plugins", "_official_plugins", "_plugins")
+_M3A_TIER_SHIFT_NOTES: tuple[str, ...] = (
+    "Built-in tier expanded from 18 to 22 extractors (`eml`, `mbox`, `rtf`, `epub`, and pure-stdlib `lzma` `7z` moved from `future_plugin` to `builtin`), shifting the `builtin` denominator.",
+    "Previous `future_plugin` tier split into `official_plugins` (`pdf_complex`, `sqlite`, `parquet`, `ole2`, `doc`, `xls`, `ppt`, `msg`, `rar`) and `future_plugin_ocr` (`pdf_scanned`, `png`, `tiff`).",
+    "`ole2` fixture upgraded from minimal escalation marker to valid CFBF v3 + Word97 FIB `0xA5EC` + `1Table` `Clx`/`PlcPcd` with synthetic PII for paired extraction parity.",
+)
+
 
 def _is_forbidden_kv(key: str, val: Any) -> bool:
     if key in _FORBIDDEN_RAW_PII_KEYS:
@@ -139,11 +147,37 @@ def _metric_delta(prev_val: Any, curr_val: Any) -> float | None:
     return None
 
 
+def _resolve_prev_b2_report(prev_b2: dict[str, Any], key: str) -> tuple[str | None, dict[str, Any] | None]:
+    direct = prev_b2.get(key)
+    if isinstance(direct, dict):
+        return key, direct
+    for suffix in _PLUGIN_RUN_SUFFIXES:
+        if key.endswith(suffix):
+            base_key = key[: -len(suffix)]
+            cand = prev_b2.get(base_key)
+            if isinstance(cand, dict):
+                return base_key, cand
+    return None, None
+
+
+def _comparison_label(prev_schema: Any, curr_schema: Any) -> str:
+    prev_s = str(prev_schema or "")
+    curr_s = str(curr_schema or "")
+    if prev_s.startswith("m2-5f") and curr_s.startswith("m3a"):
+        return "M2.5f -> M3a"
+    if prev_s.startswith("m2-5e") and curr_s.startswith("m2-5f"):
+        return "M2.5e -> M2.5f"
+    if prev_s and curr_s:
+        return f"{prev_s} -> {curr_s}"
+    return "Previous -> Current"
+
+
 def _build_comparison(
     *,
     prev_baseline: dict[str, Any],
     curr_b1: dict[str, dict[str, Any]],
     curr_b2: dict[str, dict[str, Any]],
+    curr_schema_version: str = "",
 ) -> dict[str, Any]:
     prev_b1 = prev_baseline.get("boundary1") or {}
     prev_b2 = prev_baseline.get("boundary2") or {}
@@ -165,27 +199,58 @@ def _build_comparison(
                 }
 
     b2_cmp: dict[str, Any] = {}
+    saw_tier_shift = False
     for key, curr_rep in curr_b2.items():
-        prev_rep = prev_b2.get(key)
+        prev_key, prev_rep = _resolve_prev_b2_report(prev_b2, key)
         if not isinstance(prev_rep, dict):
             continue
         b2_cmp[key] = {}
         for prof in ("balanced", "high_recall"):
-            for stier in ("builtin", "future_plugin"):
-                p_sum = _extract_b2_summary(prev_rep, prof, stier)
+            curr_prof = ((curr_rep.get("headline") or {}).get("profiles") or {}).get(prof) or {}
+            prev_prof = ((prev_rep.get("headline") or {}).get("profiles") or {}).get(prof) or {}
+            is_m3a_split = ("future_plugin" in prev_prof) and (
+                "official_plugins" in curr_prof or "future_plugin_ocr" in curr_prof
+            )
+            if is_m3a_split:
+                saw_tier_shift = True
+
+            for stier in _B2_TIERS_ORDERED:
                 c_sum = _extract_b2_summary(curr_rep, prof, stier)
+                if not c_sum:
+                    continue
+                prev_tier = stier
+                p_sum = _extract_b2_summary(prev_rep, prof, prev_tier)
+                if p_sum is None and stier in ("official_plugins", "future_plugin_ocr"):
+                    prev_tier = "future_plugin"
+                    p_sum = _extract_b2_summary(prev_rep, prof, prev_tier)
                 if p_sum and c_sum:
-                    b2_cmp[key][f"{prof}/{stier}"] = {
+                    entry: dict[str, Any] = {
                         "prev": p_sum,
                         "curr": c_sum,
                         "delta": {m: _metric_delta(p_sum.get(m), c_sum.get(m)) for m in c_sum},
                     }
+                    if prev_key != key:
+                        entry["prev_suite"] = prev_key
+                    if prev_tier != stier:
+                        entry["prev_tier"] = prev_tier
+                    if is_m3a_split:
+                        entry["denominator_shifted"] = True
+                    b2_cmp[key][f"{prof}/{stier}"] = entry
 
-    return {
+    label = _comparison_label(prev_baseline.get("schema_version"), curr_schema_version)
+    if label == "M2.5f -> M3a":
+        saw_tier_shift = True
+
+    out: dict[str, Any] = {
+        "label": label,
         "prev_schema_version": prev_baseline.get("schema_version"),
+        "curr_schema_version": curr_schema_version or None,
         "boundary1": b1_cmp,
         "boundary2": b2_cmp,
     }
+    if saw_tier_shift:
+        out["tier_shift_notes"] = list(_M3A_TIER_SHIFT_NOTES)
+    return out
 
 
 def build_baseline_report(
@@ -291,6 +356,7 @@ def build_baseline_report(
             prev_baseline=prev_data,
             curr_b1=b1_out,
             curr_b2=b2_out,
+            curr_schema_version=schema_version,
         )
 
     return baseline
@@ -348,7 +414,7 @@ def format_baseline_markdown(baseline: dict[str, Any]) -> str:
         rev = (rep.get("diagnostics") or {}).get("reveal_check") or {}
         rev_str = f"enabled={rev.get('enabled')} consistent={rev.get('consistent')} objs={rev.get('checked_objects')}"
         for prof in ("balanced", "high_recall"):
-            for stier in ("builtin", "future_plugin"):
+            for stier in _B2_TIERS_ORDERED:
                 s = _extract_b2_summary(rep, prof, stier)
                 if not s:
                     continue
@@ -359,10 +425,11 @@ def format_baseline_markdown(baseline: dict[str, Any]) -> str:
 
     cmp_data = baseline.get("comparison")
     if isinstance(cmp_data, dict):
+        cmp_label = str(cmp_data.get("label") or "M2.5e -> M2.5f")
         lines.extend(
             [
                 "",
-                "## 3. Comparison Table (`M2.5e -> M2.5f`)",
+                f"## 3. Comparison Table (`{cmp_label}`)",
                 "",
                 "| Contour | Slice | Prev F1 | Curr F1 | Delta F1 | Prev R | Curr R | Delta R |",
                 "|---|---|---|---|---|---|---|---|",
@@ -378,10 +445,16 @@ def format_baseline_markdown(baseline: dict[str, Any]) -> str:
         for key, slices in (cmp_data.get("boundary2") or {}).items():
             for sl, entry in slices.items():
                 p, c, d = entry["prev"], entry["curr"], entry["delta"]
+                prev_tier_note = f" (vs `{entry['prev_tier']}`)" if entry.get("prev_tier") else ""
                 lines.append(
-                    f"| B2 `{key}` | `{sl}` | {_fmt_num(p.get('f1'))} | {_fmt_num(c.get('f1'))} | {_fmt_delta(d.get('f1'))} "
+                    f"| B2 `{key}` | `{sl}`{prev_tier_note} | {_fmt_num(p.get('f1'))} | {_fmt_num(c.get('f1'))} | {_fmt_delta(d.get('f1'))} "
                     f"| {_fmt_num(p.get('recall'))} | {_fmt_num(c.get('recall'))} | {_fmt_delta(d.get('recall'))} |"
                 )
+        tier_notes = cmp_data.get("tier_shift_notes")
+        if isinstance(tier_notes, list) and tier_notes:
+            lines.extend(["", "### Tier Denominator & Fixture Notes", ""])
+            for note in tier_notes:
+                lines.append(f"- {note}")
 
     lines.append("")
     return "\n".join(lines)

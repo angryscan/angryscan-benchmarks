@@ -1,11 +1,13 @@
 """Extensible `FORMAT_REGISTRY` and paired Boundary 2 generator for `.cache/documents_v2/` (`m2-5e`).
 
 Generates paired canonical documents across:
-- All 18 built-in `ads-extract` extractors (`support_tier="builtin"`) + 5 text encodings
-  (`UTF-8`, `CP1251`, `KOI8-R`, `Windows-1252`, `UTF-16LE/BE`).
-- Future M3/M4 plugin formats (`support_tier="future_plugin"`): `pdf_complex`, `pdf_scanned`,
-  `eml`, `mbox`, `rtf`, `epub`, `sqlite`, `parquet`, `png`, `tiff`, plus `external_cli`
-  (`7z`, `rar`, `doc`, `xls`, `ppt`) and `optional_fixture` (`msg`).
+- All 22 built-in `ads-extract` extractors (`support_tier="builtin"`) + 5 text encodings
+  (`UTF-8`, `CP1251`, `KOI8-R`, `Windows-1252`, `UTF-16LE/BE`), including `eml`, `mbox`,
+  `rtf`, `epub`, and pure-stdlib `lzma` `7z`.
+- Official M3a plugin formats (`support_tier="official_plugins"`): `ole2` (valid CFBF v3 +
+  Word97 FIB `0xA5EC`), `pdf_complex`, `sqlite`, `parquet`, plus `external_cli` (`rar`,
+  `doc`, `xls`, `ppt`) and `optional_fixture` (`msg`).
+- Future OCR plugin formats (`support_tier="future_plugin_ocr"`): `pdf_scanned`, `png`, `tiff`.
 - All 103 detectors from `generators/_synth_v2.py` across 4 surface strata, NBSP/linebreaks,
   6 Russian grammatical cases, and without anti-collision filtering, plus clean noise.
 - Three content archetypes (`prose` including `64 KiB` / `256 KiB` chunk-boundary traps,
@@ -36,6 +38,7 @@ if str(REPO_ROOT) not in sys.path:
 try:
     from ._format_writers import (
         MissingToolError,
+        build_7z_stdlib,
         build_bzip2_bytes,
         build_csv_bytes,
         build_docx_real,
@@ -99,6 +102,7 @@ try:
 except ImportError:
     from _format_writers import (
         MissingToolError,
+        build_7z_stdlib,
         build_bzip2_bytes,
         build_csv_bytes,
         build_docx_real,
@@ -161,7 +165,7 @@ except ImportError:
     )
 
 DEFAULT_SEED = 20250303
-VALID_SUPPORT_TIERS: frozenset[str] = frozenset({"builtin", "future_plugin"})
+VALID_SUPPORT_TIERS: frozenset[str] = frozenset({"builtin", "official_plugins", "future_plugin_ocr"})
 VALID_GENERATOR_MODES: frozenset[str] = frozenset({"stdlib_stress", "real_writer", "external_cli", "optional_fixture"})
 VALID_BASELINE_KINDS: frozenset[str] = frozenset({"txt", "canonical_record", "txt_rendered", "inherited"})
 PROTECTED_DIR_NAMES: frozenset[str] = frozenset(
@@ -266,24 +270,26 @@ _FORMAT_SPECS: tuple[FormatSpec, ...] = (
     FormatSpec("tzst", "builtin", ("prose", "tables_with_headers", "tables_headerless", "configs_logs"), "inherited", "stdlib_stress", "builtin.zstd", _render_tzst_stdlib, None),
     FormatSpec("bz2", "builtin", ("prose", "tables_with_headers", "tables_headerless", "configs_logs"), "inherited", "stdlib_stress", "builtin.bzip2", build_bzip2_bytes, None),
     FormatSpec("tbz2", "builtin", ("prose", "tables_with_headers", "tables_headerless", "configs_logs"), "inherited", "stdlib_stress", "builtin.bzip2", _render_tbz2_stdlib, None),
-    # --- Future M3/M4 plugins & OLE2 escalation marker ---
-    FormatSpec("ole2", "future_plugin", ("prose",), "txt", "stdlib_stress", "builtin.ole2", build_ole2_escalation_marker, None),
-    FormatSpec("pdf_complex", "future_plugin", ("prose", "tables_with_headers"), "txt_rendered", "stdlib_stress", None, build_pdf_complex_stdlib, build_pdf_complex_real),
-    FormatSpec("pdf_scanned", "future_plugin", ("prose", "tables_with_headers"), "txt_rendered", "stdlib_stress", None, build_pdf_scanned_stdlib, build_pdf_scanned_real),
-    FormatSpec("eml", "future_plugin", ("prose", "tables_with_headers", "configs_logs"), "txt", "stdlib_stress", None, build_eml_stdlib, None),
-    FormatSpec("mbox", "future_plugin", ("prose", "configs_logs"), "txt", "stdlib_stress", None, build_mbox_stdlib, None),
-    FormatSpec("rtf", "future_plugin", ("prose", "tables_with_headers", "configs_logs"), "txt_rendered", "stdlib_stress", None, build_rtf_stdlib, None),
-    FormatSpec("epub", "future_plugin", ("prose", "tables_with_headers", "configs_logs"), "txt_rendered", "stdlib_stress", None, build_epub_stdlib, None),
-    FormatSpec("sqlite", "future_plugin", ("tables_with_headers", "tables_headerless"), "canonical_record", "stdlib_stress", None, build_sqlite_stdlib, None),
-    FormatSpec("parquet", "future_plugin", ("tables_with_headers", "tables_headerless"), "canonical_record", "real_writer", None, None, build_parquet_real),
-    FormatSpec("png", "future_plugin", ("prose", "tables_with_headers"), "txt_rendered", "stdlib_stress", None, build_png_stdlib, _render_png_real),
-    FormatSpec("tiff", "future_plugin", ("prose", "tables_with_headers"), "txt_rendered", "stdlib_stress", None, build_tiff_stdlib, _render_tiff_real),
-    FormatSpec("7z", "future_plugin", ("prose", "tables_with_headers"), "inherited", "external_cli", None, None, None),
-    FormatSpec("rar", "future_plugin", ("prose", "tables_with_headers"), "inherited", "external_cli", None, None, None),
-    FormatSpec("doc", "future_plugin", ("prose",), "txt", "external_cli", None, None, None),
-    FormatSpec("xls", "future_plugin", ("tables_with_headers", "tables_headerless"), "canonical_record", "external_cli", None, None, None),
-    FormatSpec("ppt", "future_plugin", ("prose",), "txt", "external_cli", None, None, None),
-    FormatSpec("msg", "future_plugin", ("prose",), "txt", "optional_fixture", None, None, None),
+    FormatSpec("7z", "builtin", ("prose", "tables_with_headers", "tables_headerless", "configs_logs"), "inherited", "stdlib_stress", "builtin.sevenz", build_7z_stdlib, None),
+    # --- Built-in email, rich text & ebook (M3a: 22 built-in extractors total) ---
+    FormatSpec("eml", "builtin", ("prose", "tables_with_headers", "configs_logs"), "txt", "stdlib_stress", "builtin.eml", build_eml_stdlib, None),
+    FormatSpec("mbox", "builtin", ("prose", "configs_logs"), "txt", "stdlib_stress", "builtin.mbox", build_mbox_stdlib, None),
+    FormatSpec("rtf", "builtin", ("prose", "tables_with_headers", "configs_logs"), "txt_rendered", "stdlib_stress", "builtin.rtf", build_rtf_stdlib, None),
+    FormatSpec("epub", "builtin", ("prose", "tables_with_headers", "configs_logs"), "txt_rendered", "stdlib_stress", "builtin.zip", build_epub_stdlib, None),
+    # --- Official M3a plugins (PDFium, libarchive, SQLite, Parquet, legacy-office) ---
+    FormatSpec("ole2", "official_plugins", ("prose",), "txt", "stdlib_stress", "builtin.ole2", build_ole2_escalation_marker, None),
+    FormatSpec("pdf_complex", "official_plugins", ("prose", "tables_with_headers"), "txt_rendered", "stdlib_stress", None, build_pdf_complex_stdlib, build_pdf_complex_real),
+    FormatSpec("sqlite", "official_plugins", ("tables_with_headers", "tables_headerless"), "canonical_record", "stdlib_stress", None, build_sqlite_stdlib, None),
+    FormatSpec("parquet", "official_plugins", ("tables_with_headers", "tables_headerless"), "canonical_record", "real_writer", None, None, build_parquet_real),
+    FormatSpec("rar", "official_plugins", ("prose", "tables_with_headers"), "inherited", "external_cli", None, None, None),
+    FormatSpec("doc", "official_plugins", ("prose",), "txt", "external_cli", None, None, None),
+    FormatSpec("xls", "official_plugins", ("tables_with_headers", "tables_headerless"), "canonical_record", "external_cli", None, None, None),
+    FormatSpec("ppt", "official_plugins", ("prose",), "txt", "external_cli", None, None, None),
+    FormatSpec("msg", "official_plugins", ("prose",), "txt", "optional_fixture", None, None, None),
+    # --- Future OCR plugins (deferred beyond M3a) ---
+    FormatSpec("pdf_scanned", "future_plugin_ocr", ("prose", "tables_with_headers"), "txt_rendered", "stdlib_stress", None, build_pdf_scanned_stdlib, build_pdf_scanned_real),
+    FormatSpec("png", "future_plugin_ocr", ("prose", "tables_with_headers"), "txt_rendered", "stdlib_stress", None, build_png_stdlib, _render_png_real),
+    FormatSpec("tiff", "future_plugin_ocr", ("prose", "tables_with_headers"), "txt_rendered", "stdlib_stress", None, build_tiff_stdlib, _render_tiff_real),
 )
 
 FORMAT_REGISTRY: dict[str, FormatSpec] = {spec.id: spec for spec in _FORMAT_SPECS}
@@ -1304,7 +1310,7 @@ def _emit_stdlib_archives_and_ole2(ctx: _EmissionContext) -> None:
     cfg_b = c.config_text.encode("utf-8")
     noise_b = c.noise_prose_text.encode("utf-8")
 
-    for fmt_id in ("zip", "tar", "tgz", "tzst", "tbz2"):
+    for fmt_id in ("zip", "tar", "tgz", "tzst", "tbz2", "7z"):
         fn = _require_stdlib_fn(fmt_id)
         ctx.emit(fmt_id, mt, "prose", "main", "binary", gm, "txt", "prose_main_txt", ctx.prose_exp, ctx.prose_bytes_len,
                  lambda f=fn: f([("doc.txt", prose_b)]))
@@ -1476,7 +1482,7 @@ def _emit_external_cli_and_fixtures(
     csv_wh_bytes = _require_stdlib_fn("csv")(list(map(list, c.table_rows_with_headers)))
     hl_lists = [list(row) for row in c.table_rows_headerless]
 
-    for fmt_id in ("7z", "rar"):
+    for fmt_id in ("rar",):
         ctx.emit(fmt_id, "cli", "prose", "main", "binary", "external_cli", "txt", "prose_main_txt", ctx.prose_exp,
                  ctx.prose_bytes_len, lambda f=fmt_id: build_external_cli_bytes(f, "doc.txt", prose_b, tool_finder=finder))
         ctx.emit(fmt_id, "cli", "tables_with_headers", "main", "binary", "external_cli", "canonical_record", "tables_wh_records",

@@ -35,7 +35,7 @@ def _write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
 
 
 def _create_synthetic_fixture(root: Path) -> tuple[Path, Path, list[dict[str, Any]]]:
-    """Create a compact synthetic documents_v2 fixture covering builtin, future_plugin, baselines, and missing tools."""
+    """Create a compact synthetic documents_v2 fixture covering builtin, official_plugins, future_plugin_ocr, baselines, and missing tools."""
     docs_dir = root / "documents_v2"
     docs_dir.mkdir(parents=True, exist_ok=True)
     bdir = docs_dir / "baselines"
@@ -107,7 +107,9 @@ def _create_synthetic_fixture(root: Path) -> tuple[Path, Path, list[dict[str, An
         "zip/stdlib_tables_headerless_main.zip": b"PK\x03\x04fake-zip-headerless-csv",
         "ole2/stdlib_prose_main.ole2": b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1marker",
         "pdf_complex/stdlib_prose_main.pdf": b"%PDF-1.4\nrotated-stream\n",
-        "eml/stdlib_prose_main.eml": b"Subject: Test\n\n" + prose_txt.encode("utf-8"),
+        "pdf_scanned/stdlib_prose_main.pdf": b"%PDF-1.4\nraster-image\n",
+        "eml/stdlib_prose_main.eml": b"From: sender@corp.example.org\nTo: archive@corp.example.org\nSubject: Test\n\n" + prose_txt.encode("utf-8"),
+        "sqlite/stdlib_tables_headerless_main.sqlite": b"SQLite format 3\x00fake",
     }
     for rel, data in files_to_create.items():
         fpath = docs_dir / rel
@@ -216,7 +218,7 @@ def _create_synthetic_fixture(root: Path) -> tuple[Path, Path, list[dict[str, An
             "id": "ole2__stdlib__prose__main",
             "rel_path": "ole2/stdlib_prose_main.ole2",
             "format": "ole2",
-            "support_tier": "future_plugin",
+            "support_tier": "official_plugins",
             "extractor_id": "builtin.ole2",
             "encoding": "binary",
             "archetype": "prose",
@@ -232,7 +234,7 @@ def _create_synthetic_fixture(root: Path) -> tuple[Path, Path, list[dict[str, An
             "id": "pdf_complex__stdlib__prose__main",
             "rel_path": "pdf_complex/stdlib_prose_main.pdf",
             "format": "pdf_complex",
-            "support_tier": "future_plugin",
+            "support_tier": "official_plugins",
             "extractor_id": None,
             "encoding": "binary",
             "archetype": "prose",
@@ -245,11 +247,27 @@ def _create_synthetic_fixture(root: Path) -> tuple[Path, Path, list[dict[str, An
             "expected_values": exp_prose,
         },
         {
+            "id": "sqlite__stdlib__tables_headerless__main",
+            "rel_path": "sqlite/stdlib_tables_headerless_main.sqlite",
+            "format": "sqlite",
+            "support_tier": "official_plugins",
+            "extractor_id": None,
+            "encoding": "binary",
+            "archetype": "tables_headerless",
+            "baseline_kind": "canonical_record",
+            "baseline_rel_path": "baselines/tables_headerless.records.jsonl",
+            "status": "generated",
+            "is_clean_noise": False,
+            "raw_file_bytes": len(files_to_create["sqlite/stdlib_tables_headerless_main.sqlite"]),
+            "canonical_utf8_bytes": len(tsv_txt.encode("utf-8")),
+            "expected_values": exp_prose,
+        },
+        {
             "id": "eml__stdlib__prose__main",
             "rel_path": "eml/stdlib_prose_main.eml",
             "format": "eml",
-            "support_tier": "future_plugin",
-            "extractor_id": None,
+            "support_tier": "builtin",
+            "extractor_id": "builtin.eml",
             "encoding": "utf-8",
             "archetype": "prose",
             "baseline_kind": "txt",
@@ -261,17 +279,33 @@ def _create_synthetic_fixture(root: Path) -> tuple[Path, Path, list[dict[str, An
             "expected_values": exp_prose,
         },
         {
-            "id": "7z__cli__prose__main",
-            "rel_path": "7z/cli_prose_main.7z",
-            "format": "7z",
-            "support_tier": "future_plugin",
+            "id": "pdf_scanned__stdlib__prose__main",
+            "rel_path": "pdf_scanned/stdlib_prose_main.pdf",
+            "format": "pdf_scanned",
+            "support_tier": "future_plugin_ocr",
+            "extractor_id": None,
+            "encoding": "binary",
+            "archetype": "prose",
+            "baseline_kind": "txt",
+            "baseline_rel_path": "baselines/prose_main.txt",
+            "status": "generated",
+            "is_clean_noise": False,
+            "raw_file_bytes": len(files_to_create["pdf_scanned/stdlib_prose_main.pdf"]),
+            "canonical_utf8_bytes": len(prose_txt.encode("utf-8")),
+            "expected_values": exp_prose,
+        },
+        {
+            "id": "rar__cli__prose__main",
+            "rel_path": "rar/cli_prose_main.rar",
+            "format": "rar",
+            "support_tier": "official_plugins",
             "extractor_id": None,
             "encoding": "binary",
             "archetype": "prose",
             "baseline_kind": "txt",
             "baseline_rel_path": "baselines/prose_main.txt",
             "status": "not_generated_missing_tool",
-            "missing_tool": "7z",
+            "missing_tool": "rar",
             "is_clean_noise": False,
             "raw_file_bytes": 0,
             "canonical_utf8_bytes": len(prose_txt.encode("utf-8")),
@@ -313,6 +347,8 @@ class EvalBoundary2Tests(unittest.TestCase):
             "--out-report",
             "--check-reveal",
             "--include-raw-values",
+            "--plugin-dir",
+            "--plugin-pubkey",
             "--bootstrap-b",
             "--seed",
         ):
@@ -530,14 +566,16 @@ class EvalBoundary2Tests(unittest.TestCase):
                     emit_doc("docx/stdlib_tables_with_headers_main.docx", "docx", "pii.email", "a@example.org", "page:1 > bytes 20..33")
                     emit_doc("zip/stdlib_tables_headerless_main.zip", "zip", "ru.inn.10", "7707083893", "entry:headerless.csv > bytes 0..10")
                     emit_doc("zip/stdlib_tables_headerless_main.zip", "zip", "pii.email", "a@example.org", "entry:headerless.csv > bytes 11..24")
-                    emit_doc("eml/stdlib_prose_main.eml", "eml", "pii.email", "a@example.org", "bytes 30..43")
+                    emit_doc("eml/stdlib_prose_main.eml", "eml", "ru.inn.10", "7707083893", "entry:part-001.txt > bytes 0..10")
+                    emit_doc("eml/stdlib_prose_main.eml", "eml", "pii.email", "a@example.org", "entry:part-001.txt > bytes 12..25")
+                    emit_doc("sqlite/stdlib_tables_headerless_main.sqlite", "sqlite", "pii.email", "a@example.org", "main.grid#row=0")
 
                     out_p.write_text("".join(json.dumps(r) + "\n" for r in rows_out), encoding="utf-8")
-                    return eval_boundary2.CliResult(0, stdout=json.dumps({"skipped_objects": 2, "errored_objects": 0}))
+                    return eval_boundary2.CliResult(0, stdout=json.dumps({"skipped_objects": 3, "errored_objects": 0}))
 
                 # Per-file --json scan <file> --no-store control call
                 target_file = next((a for a in cmd if str(docs_dir) in a), "")
-                if target_file.endswith(".ole2") or "pdf_complex" in target_file:
+                if target_file.endswith(".ole2") or "pdf_complex" in target_file or "pdf_scanned" in target_file:
                     return eval_boundary2.CliResult(0, stdout=json.dumps({"skipped_objects": 1, "errored_objects": 0}))
                 return eval_boundary2.CliResult(0, stdout=json.dumps({"skipped_objects": 0, "errored_objects": 0}))
 
@@ -606,31 +644,37 @@ class EvalBoundary2Tests(unittest.TestCase):
             for flds in headerless_calls:
                 self.assertTrue(all(name == "" for name, _ in flds), msg=f"Expected empty field names for headerless: {flds}")
 
-            # 4. Separate builtin vs future_plugin, End-to-End vs Attempted-Only Recall, and missing_tool counter
+            # 4. Separate builtin vs official_plugins vs future_plugin_ocr, End-to-End vs Attempted-Only Recall, and missing_tool counter
             bal_builtin = report["headline"]["profiles"]["balanced"]["builtin"]
-            bal_future = report["headline"]["profiles"]["balanced"]["future_plugin"]
-            # builtin expected = txt(2) + csv(2) + docx(2) + zip(2) = 8; TP = 2+1+2+2 = 7 (ole2 is future_plugin!)
-            self.assertEqual(bal_builtin["micro"]["tp"], 7)
+            bal_official = report["headline"]["profiles"]["balanced"]["official_plugins"]
+            bal_ocr = report["headline"]["profiles"]["balanced"]["future_plugin_ocr"]
+            # builtin expected = txt(2) + csv(2) + docx(2) + zip(2) + eml(2) = 10; TP = 2+1+2+2+2 = 9 (ole2 is official_plugins!)
+            self.assertEqual(bal_builtin["micro"]["tp"], 9)
             self.assertEqual(bal_builtin["micro"]["fn"], 1)
-            self.assertAlmostEqual(bal_builtin["micro"]["recall"], 0.875, places=5)
+            self.assertAlmostEqual(bal_builtin["micro"]["recall"], 0.9, places=5)
             self.assertEqual(bal_builtin["counts"]["skipped_objects"], 0)
 
-            # Attempted-Only matches End-to-End for builtin here -> TP=7, FN=1 (csv missed inn), recall = 7/8 = 0.875
+            # Attempted-Only matches End-to-End for builtin here -> TP=9, FN=1 (csv missed inn), recall = 9/10 = 0.9
             bal_builtin_att = report["diagnostics"]["attempted_only"]["balanced"]["builtin"]
-            self.assertEqual(bal_builtin_att["micro"]["tp"], 7)
+            self.assertEqual(bal_builtin_att["micro"]["tp"], 9)
             self.assertEqual(bal_builtin_att["micro"]["fn"], 1)
-            self.assertAlmostEqual(bal_builtin_att["micro"]["recall"], 0.875, places=5)
+            self.assertAlmostEqual(bal_builtin_att["micro"]["recall"], 0.9, places=5)
 
-            # future_plugin: ole2 (2 expected, skipped -> 0 TP) + pdf_complex (2 expected, skipped -> 0 TP) + eml (2 expected, 1 TP) = 1/6 End-to-End
-            self.assertEqual(bal_future["micro"]["tp"], 1)
-            self.assertEqual(bal_future["micro"]["fn"], 5)
-            self.assertAlmostEqual(bal_future["micro"]["recall"], 1.0 / 6.0, places=5)
-            self.assertEqual(bal_future["counts"]["skipped_objects"], 2)
-            self.assertEqual(bal_future["counts"]["not_generated_missing_tool"], 1)
+            # official_plugins: ole2 (2 expected, skipped -> 0 TP) + pdf_complex (2 expected, skipped -> 0 TP) + sqlite (2 expected, 1 TP) = 1/6 End-to-End
+            self.assertEqual(bal_official["micro"]["tp"], 1)
+            self.assertEqual(bal_official["micro"]["fn"], 5)
+            self.assertAlmostEqual(bal_official["micro"]["recall"], 1.0 / 6.0, places=5)
+            self.assertEqual(bal_official["counts"]["skipped_objects"], 2)
+            self.assertEqual(bal_official["counts"]["not_generated_missing_tool"], 1)
 
-            # future_plugin Attempted-Only excludes skipped ole2 & pdf_complex -> eml only -> 1/2 = 0.5
-            bal_future_att = report["diagnostics"]["attempted_only"]["balanced"]["future_plugin"]
-            self.assertAlmostEqual(bal_future_att["micro"]["recall"], 0.5, places=5)
+            # official_plugins Attempted-Only excludes skipped ole2 & pdf_complex -> sqlite only -> 1/2 = 0.5
+            bal_official_att = report["diagnostics"]["attempted_only"]["balanced"]["official_plugins"]
+            self.assertAlmostEqual(bal_official_att["micro"]["recall"], 0.5, places=5)
+
+            # future_plugin_ocr: pdf_scanned (2 expected, skipped -> 0 TP)
+            self.assertEqual(bal_ocr["micro"]["tp"], 0)
+            self.assertEqual(bal_ocr["micro"]["fn"], 2)
+            self.assertEqual(bal_ocr["counts"]["skipped_objects"], 1)
 
             # 5. Baseline & DeltaRecall / DeltaFP (csv Balanced recall=0.5 vs canonical_record baseline=1.0 -> -0.5)
             csv_bal = bal_builtin["per_format"]["csv"]
@@ -660,14 +704,16 @@ class EvalBoundary2Tests(unittest.TestCase):
             self.assertEqual(hr_builtin_noise["clean_docs_with_fp"], 1)
             self.assertAlmostEqual(hr_builtin_noise["clean_doc_fp_rate"], 0.5, places=5)
 
-            # 7. 2D matrix detector_key x format (separated for builtin & future_plugin) & Locator structure
+            # 7. 2D matrix detector_key x format (separated for builtin, official_plugins, future_plugin_ocr) & Locator structure
             mat_bal = report["diagnostics"]["detector_x_format"]["balanced"]
             self.assertIn("builtin", mat_bal)
-            self.assertIn("future_plugin", mat_bal)
+            self.assertIn("official_plugins", mat_bal)
+            self.assertIn("future_plugin_ocr", mat_bal)
             self.assertIn("ru.inn.10", mat_bal["builtin"])
             self.assertIn("csv", mat_bal["builtin"]["ru.inn.10"])
-            self.assertEqual(mat_bal["future_plugin"]["ru.inn.10"]["ole2"]["skipped_fn"], 1)
-            self.assertIn("pdf_complex", mat_bal["future_plugin"]["ru.inn.10"])
+            self.assertEqual(mat_bal["official_plugins"]["ru.inn.10"]["ole2"]["skipped_fn"], 1)
+            self.assertIn("pdf_complex", mat_bal["official_plugins"]["ru.inn.10"])
+            self.assertEqual(mat_bal["future_plugin_ocr"]["ru.inn.10"]["pdf_scanned"]["skipped_fn"], 1)
 
             # 7b. Bootstrap CI (B >= 1000) for F1 & dual FP/MiB + Wilson CI on unclustered synthetic docs
             self.assertIn("micro_f1", bal_builtin["bootstrap_ci"])
@@ -907,14 +953,15 @@ class EvalBoundary2Tests(unittest.TestCase):
             )
 
             cov = report["diagnostics"]["coverage"]
-            self.assertEqual(cov["builtin_extractors_expected"], 18)
-            self.assertEqual(len(cov["builtin_extractors_seen"]), 18)
+            self.assertEqual(cov["builtin_extractors_expected"], 22)
+            self.assertEqual(len(cov["builtin_extractors_seen"]), 22)
             self.assertGreaterEqual(len(cov["encodings_seen"]), 5)
 
             miss_tools = report["diagnostics"]["not_generated_missing_tool"]
             self.assertGreater(miss_tools["total"], 0)
-            for fmt in ("7z", "rar", "doc", "xls", "ppt", "msg"):
+            for fmt in ("rar", "doc", "xls", "ppt", "msg"):
                 self.assertIn(fmt, miss_tools["by_format"])
+            self.assertNotIn("7z", miss_tools["by_format"])
 
             # Both headerless (all name == "") and with-headers (non-empty names) exercised
             self.assertTrue(any(is_hl for is_hl, _ in record_calls_by_header))
@@ -1478,6 +1525,326 @@ class EvalBoundary2Tests(unittest.TestCase):
                     boundary1_paths={"hosted_splits_holdout": b1_p},
                     boundary2_paths={"stdlib_stress": b2_no_rev_p},
                 )
+
+    def test_plugin_dir_install_and_stratified_reveal_on_new_builtin_and_official_plugins(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            docs_dir, manifest_path, rows = _create_synthetic_fixture(tmp_path)
+            # Add new builtin formats (mbox, rtf, 7z) so reveal stratification covers all new builtin + official_plugins
+            prose_txt = (docs_dir / "baselines/prose_main.txt").read_text(encoding="utf-8")
+            exp_prose = [
+                {"detector_key": "ru.inn.10", "value": "7707083893"},
+                {"detector_key": "pii.email", "value": "a@example.org"},
+            ]
+            extra_specs = [
+                ("mbox", "mbox/stdlib_prose_main.mbox", "builtin", "builtin.mbox", b"From a@b Wed Jan 1 00:00:00 2025\n\n" + prose_txt.encode("utf-8")),
+                ("rtf", "rtf/stdlib_prose_main.rtf", "builtin", "builtin.rtf", b"{\\rtf1 7707083893 a@example.org}"),
+                ("7z", "7z/stdlib_prose_main.7z", "builtin", "builtin.sevenz", b"7z\xbc\xaf\x27\x1c\x00\x04dummy"),
+            ]
+            for fmt_id, rel, tier, ext_id, data in extra_specs:
+                fp = docs_dir / rel
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_bytes(data)
+                rows.append(
+                    {
+                        "id": f"{fmt_id}__stdlib__prose__main",
+                        "rel_path": rel,
+                        "format": fmt_id,
+                        "support_tier": tier,
+                        "extractor_id": ext_id,
+                        "encoding": "binary",
+                        "archetype": "prose",
+                        "baseline_kind": "txt",
+                        "baseline_rel_path": "baselines/prose_main.txt",
+                        "status": "generated",
+                        "is_clean_noise": False,
+                        "raw_file_bytes": len(data),
+                        "canonical_utf8_bytes": len(prose_txt.encode("utf-8")),
+                        "expected_values": exp_prose,
+                    }
+                )
+            _write_jsonl(manifest_path, rows)
+
+            # Create fake signed .adsbundle files in plugin_dir
+            plugin_dir = tmp_path / "signed_bundles"
+            plugin_dir.mkdir()
+            bundle_a = plugin_dir / "ads-extractor-legacy-office.adsbundle"
+            bundle_b = plugin_dir / "ads-extractor-pdfium.adsbundle"
+            bundle_c = plugin_dir / "ads-extractor-sqlite.adsbundle"
+            for b in (bundle_a, bundle_b, bundle_c):
+                b.write_bytes(b"ADSBUNDLE")
+            plugin_key = "ab" * 32
+
+            plugin_install_cmds: list[list[str]] = []
+            reveal_scan_targets: list[str] = []
+
+            def fake_cli_runner(cmd: list[str]) -> eval_boundary2.CliResult:
+                if "plugin" in cmd and "install" in cmd:
+                    plugin_install_cmds.append(list(cmd))
+                    return eval_boundary2.CliResult(0, stdout=json.dumps({"installed": True}))
+
+                if "reveal" in cmd:
+                    scan_ulid = _parse_cli_arg(cmd, "--scan") or "01REV"
+                    obj_id = int(_parse_cli_arg(cmd, "--object") or "1")
+                    return eval_boundary2.CliResult(
+                        0,
+                        stdout=json.dumps(
+                            {
+                                "scan_ulid": scan_ulid,
+                                "object_id": obj_id,
+                                "findings": [
+                                    {
+                                        "finding_index": 0,
+                                        "detector_id": 1,
+                                        "detector_key": "ru.inn.10",
+                                        "severity": "high",
+                                        "outcome": "revealed",
+                                        "verify_status": "verified",
+                                        "mode": "raw",
+                                        "matched_value": "7707083893",
+                                    }
+                                ],
+                            }
+                        ),
+                    )
+
+                stream_fmt = _parse_cli_arg(cmd, "--stream-out")
+                if stream_fmt == "jsonl":
+                    out_p = Path(_parse_cli_arg(cmd, "-o") or "")
+                    if "--save-store" in cmd:
+                        targets = [a for a in cmd if str(docs_dir) in a and "baselines" not in a]
+                        reveal_scan_targets.extend(targets)
+                        out_rows = []
+                        for idx, t in enumerate(targets, start=1):
+                            out_rows.append(
+                                {
+                                    "object_id": idx,
+                                    "source_uri": Path(t).resolve().as_uri(),
+                                    "format": Path(t).suffix.lstrip("."),
+                                    "detector_key": "ru.inn.10",
+                                    "severity": "high",
+                                    "confidence_bp": 9500,
+                                    "masked_preview": "***",
+                                    "locator": "bytes 0..10",
+                                    "raw_value": "7707083893",
+                                }
+                            )
+                        out_p.write_text("".join(json.dumps(r) + "\n" for r in out_rows), encoding="utf-8")
+                        return eval_boundary2.CliResult(
+                            0,
+                            stdout=json.dumps({"scan_ulid": "01JPLUGREV0000000000000000", "skipped_objects": 0, "errored_objects": 0}),
+                        )
+
+                    if any("baselines" in a for a in cmd):
+                        out_p.write_text("", encoding="utf-8")
+                        return eval_boundary2.CliResult(0, stdout=json.dumps({"skipped_objects": 0, "errored_objects": 0}))
+
+                    # Emit findings for all generated non-clean, non-ocr files (including ole2, pdf_complex, sqlite, eml, mbox, rtf, 7z)
+                    out_rows = []
+                    for r in rows:
+                        if r["status"] != "generated" or r.get("is_clean_noise") or r["support_tier"] == "future_plugin_ocr":
+                            continue
+                        out_rows.append(
+                            {
+                                "object_id": len(out_rows) + 1,
+                                "source_uri": (docs_dir / r["rel_path"]).resolve().as_uri(),
+                                "format": r["format"],
+                                "detector_key": "ru.inn.10",
+                                "severity": "high",
+                                "confidence_bp": 9500,
+                                "masked_preview": "***",
+                                "locator": "bytes 0..10",
+                                "raw_value": "7707083893",
+                            }
+                        )
+                    out_p.write_text("".join(json.dumps(r) + "\n" for r in out_rows), encoding="utf-8")
+                    return eval_boundary2.CliResult(0, stdout=json.dumps({"skipped_objects": 1, "errored_objects": 0}))
+
+                target_arg = next((a for a in cmd if str(docs_dir) in a), "")
+                sk = 1 if "pdf_scanned" in target_arg else 0
+                return eval_boundary2.CliResult(0, stdout=json.dumps({"skipped_objects": sk, "errored_objects": 0}))
+
+            report = eval_boundary2.evaluate_boundary2(
+                tier="synthetic",
+                manifest_path=manifest_path,
+                documents_dir=docs_dir,
+                packs=[],
+                pubkeys=[],
+                check_reveal=True,
+                plugin_dir=plugin_dir,
+                plugin_pubkey=plugin_key,
+                cli_runner=fake_cli_runner,
+                record_scanner=lambda _f, _p: [],
+            )
+
+            # 3 bundles installed into main ws + 3 bundles installed into reveal_ws = 6 install calls
+            self.assertEqual(len(plugin_install_cmds), 6)
+            for cmd in plugin_install_cmds:
+                self.assertIn("plugin", cmd)
+                self.assertIn("install", cmd)
+                self.assertIn("--pubkey", cmd)
+                self.assertIn(plugin_key, cmd)
+                self.assertIn("--trust", cmd)
+                self.assertIn("--enable", cmd)
+
+            # Sanitized plugin metadata (basenames only, zero local paths or raw keys)
+            self.assertEqual(
+                report["plugins"],
+                {
+                    "enabled": True,
+                    "bundle_count": 3,
+                    "bundles_installed": [
+                        "ads-extractor-legacy-office.adsbundle",
+                        "ads-extractor-pdfium.adsbundle",
+                        "ads-extractor-sqlite.adsbundle",
+                    ],
+                    "pubkey_provided": True,
+                },
+            )
+            serialized = json.dumps(report, ensure_ascii=False)
+            self.assertNotIn(str(plugin_dir), serialized)
+            self.assertNotIn(plugin_key, serialized)
+
+            # Stratified reveal check covered new builtin (eml, mbox, rtf, 7z) AND official_plugins (ole2, pdf_complex, sqlite)
+            rev = report["diagnostics"]["reveal_check"]
+            self.assertTrue(rev["enabled"])
+            self.assertTrue(rev["consistent"])
+            for fmt in ("eml", "mbox", "rtf", "7z"):
+                self.assertIn(fmt, rev["selected_by_tier"]["builtin"])
+            for fmt in ("ole2", "pdf_complex", "sqlite"):
+                self.assertIn(fmt, rev["selected_by_tier"]["official_plugins"])
+
+            # Single .adsbundle file also accepted for --plugin-dir
+            plugin_install_cmds.clear()
+            rep_single = eval_boundary2.evaluate_boundary2(
+                tier="synthetic",
+                manifest_path=manifest_path,
+                documents_dir=docs_dir,
+                packs=[],
+                pubkeys=[],
+                check_reveal=False,
+                plugin_dir=bundle_a,
+                plugin_pubkey=plugin_key,
+                cli_runner=fake_cli_runner,
+                record_scanner=lambda _f, _p: [],
+            )
+            self.assertEqual(len(plugin_install_cmds), 1)
+            self.assertEqual(rep_single["plugins"]["bundles_installed"], ["ads-extractor-legacy-office.adsbundle"])
+
+    def test_build_baseline_report_m2_5f_to_m3a_three_tiers_and_separate_plugin_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            def _make_m3a_b2(*, plugins_enabled: bool, official_r: float) -> dict[str, Any]:
+                return {
+                    "boundary": "boundary_2",
+                    "tier": "synthetic",
+                    "provenance_tier": "tier_s",
+                    "eval_only": True,
+                    "plugins": {
+                        "enabled": plugins_enabled,
+                        "bundle_count": 5 if plugins_enabled else 0,
+                        "bundles_installed": ["ads-extractor-pdfium.adsbundle"] if plugins_enabled else [],
+                        "pubkey_provided": plugins_enabled,
+                    },
+                    "headline": {
+                        "metric": "end_to_end_recall",
+                        "profiles": {
+                            "balanced": {
+                                "builtin": {
+                                    "micro": {"tp": 800, "fp": 10, "fn": 40, "precision": 0.987654, "recall": 0.952381, "f1": 0.969697},
+                                    "noise": {"fp_per_raw_file_mib": 10.0, "fp_per_canonical_utf8_mib": 5.0},
+                                    "counts": {"documents": 160, "processed_objects": 160, "skipped_objects": 0, "errored_objects": 0},
+                                },
+                                "official_plugins": {
+                                    "micro": {"tp": int(100 * official_r), "fp": 2, "fn": int(100 * (1 - official_r)), "precision": 0.97, "recall": official_r, "f1": official_r},
+                                    "noise": {"fp_per_raw_file_mib": 5.0, "fp_per_canonical_utf8_mib": 5.0},
+                                    "counts": {"documents": 20, "processed_objects": 20 if plugins_enabled else 0, "skipped_objects": 0 if plugins_enabled else 20, "errored_objects": 0},
+                                },
+                                "future_plugin_ocr": {
+                                    "micro": {"tp": 0, "fp": 0, "fn": 60, "precision": 0.0, "recall": 0.0, "f1": 0.0},
+                                    "noise": {"fp_per_raw_file_mib": 0.0, "fp_per_canonical_utf8_mib": 0.0},
+                                    "counts": {"documents": 9, "processed_objects": 0, "skipped_objects": 9, "errored_objects": 0},
+                                },
+                            },
+                            "high_recall": {
+                                "builtin": {
+                                    "micro": {"tp": 820, "fp": 15, "fn": 20, "precision": 0.982036, "recall": 0.97619, "f1": 0.979104},
+                                    "noise": {"fp_per_raw_file_mib": 12.0, "fp_per_canonical_utf8_mib": 6.0},
+                                    "counts": {"documents": 160, "processed_objects": 160, "skipped_objects": 0, "errored_objects": 0},
+                                },
+                                "official_plugins": {
+                                    "micro": {"tp": int(100 * official_r), "fp": 3, "fn": int(100 * (1 - official_r)), "precision": 0.96, "recall": official_r, "f1": official_r},
+                                    "noise": {"fp_per_raw_file_mib": 6.0, "fp_per_canonical_utf8_mib": 6.0},
+                                    "counts": {"documents": 20, "processed_objects": 20 if plugins_enabled else 0, "skipped_objects": 0 if plugins_enabled else 20, "errored_objects": 0},
+                                },
+                                "future_plugin_ocr": {
+                                    "micro": {"tp": 0, "fp": 0, "fn": 60, "precision": 0.0, "recall": 0.0, "f1": 0.0},
+                                    "noise": {"fp_per_raw_file_mib": 0.0, "fp_per_canonical_utf8_mib": 0.0},
+                                    "counts": {"documents": 9, "processed_objects": 0, "skipped_objects": 9, "errored_objects": 0},
+                                },
+                            },
+                        },
+                    },
+                    "diagnostics": {
+                        "attempted_only": {
+                            "balanced": {
+                                "builtin": {"micro": {"tp": 800, "fp": 10, "fn": 40, "precision": 0.987654, "recall": 0.952381, "f1": 0.969697}},
+                                "official_plugins": {"micro": {"tp": int(100 * official_r), "fp": 2, "fn": 0, "precision": 0.97, "recall": official_r, "f1": official_r}},
+                                "future_plugin_ocr": {"micro": {"tp": 0, "fp": 0, "fn": 0, "precision": 0.0, "recall": 0.0, "f1": 0.0}},
+                            },
+                            "high_recall": {
+                                "builtin": {"micro": {"tp": 820, "fp": 15, "fn": 20, "precision": 0.982036, "recall": 0.97619, "f1": 0.979104}},
+                                "official_plugins": {"micro": {"tp": int(100 * official_r), "fp": 3, "fn": 0, "precision": 0.96, "recall": official_r, "f1": official_r}},
+                                "future_plugin_ocr": {"micro": {"tp": 0, "fp": 0, "fn": 0, "precision": 0.0, "recall": 0.0, "f1": 0.0}},
+                            },
+                        },
+                        "reveal_check": {
+                            "enabled": True,
+                            "scan_ulid": "01M3AREVEAL",
+                            "checked_objects": 12 if plugins_enabled else 9,
+                            "verified_findings": 40,
+                            "selected_formats": ["7z", "eml", "mbox", "ole2", "pdf_complex", "rtf", "sqlite"] if plugins_enabled else ["7z", "eml", "mbox", "rtf"],
+                            "consistent": True,
+                        },
+                    },
+                    "packs_sha256": {"ads.pii.ru.adspack": "11" * 32},
+                    "python_env_lock_sha256": "stdlib-only",
+                }
+
+            b2_no_plug = tmp_path / "b2_stdlib.json"
+            b2_with_plug = tmp_path / "b2_stdlib_plugins.json"
+            b2_no_plug.write_text(json.dumps(_make_m3a_b2(plugins_enabled=False, official_r=0.0)), encoding="utf-8")
+            b2_with_plug.write_text(json.dumps(_make_m3a_b2(plugins_enabled=True, official_r=0.85)), encoding="utf-8")
+
+            prev_m25f = REPO_ROOT / "baselines" / "m2-5f-baseline.json"
+            baseline = build_baseline_report.build_baseline_report(
+                boundary2_paths={
+                    "stdlib_stress": b2_no_plug,
+                    "stdlib_stress_with_plugins": b2_with_plug,
+                },
+                prev_baseline_path=prev_m25f,
+                schema_version="m3a-baseline-v1",
+                title="M3a Plugin Host & Official Format Plugins",
+            )
+            md_text = build_baseline_report.format_baseline_markdown(baseline)
+
+            cmp_sec = baseline["comparison"]
+            self.assertEqual(cmp_sec["label"], "M2.5f -> M3a")
+            self.assertIn("tier_shift_notes", cmp_sec)
+            self.assertIn("stdlib_stress", cmp_sec["boundary2"])
+            self.assertIn("stdlib_stress_with_plugins", cmp_sec["boundary2"])
+            self.assertEqual(
+                cmp_sec["boundary2"]["stdlib_stress_with_plugins"]["balanced/official_plugins"]["prev_tier"],
+                "future_plugin",
+            )
+            self.assertIn("M2.5f -> M3a", md_text)
+            self.assertIn("official_plugins", md_text)
+            self.assertIn("future_plugin_ocr", md_text)
+            self.assertIn("Tier Denominator & Fixture Notes", md_text)
+            self.assertIn("0xA5EC", md_text)
+            self.assertTrue(baseline["boundary2"]["stdlib_stress_with_plugins"]["diagnostics"]["reveal_check"]["consistent"])
+            self.assertIn("attempted_only", baseline["boundary2"]["stdlib_stress_with_plugins"]["diagnostics"])
 
 
 if __name__ == "__main__":

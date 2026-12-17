@@ -54,7 +54,7 @@ FORBIDDEN_TIER_S_ORIGINS: frozenset[str] = frozenset({
 })
 FORBIDDEN_HOSTED_OSS_SOURCES: frozenset[str] = frozenset({"code_search_net_mit", "oss_tarballs", "the_stack_smol"})
 
-# Built-in + future_plugin format registry fallback (aligned with design.md §5.1).
+# Built-in (22 extractors) + official_plugins + future_plugin_ocr format registry fallback (M3a).
 BUILTIN_V2_FORMATS: frozenset[str] = frozenset({
     "txt",
     "log",
@@ -85,27 +85,53 @@ BUILTIN_V2_FORMATS: frozenset[str] = frozenset({
     "tzst",
     "bz2",
     "tbz2",
-})
-FUTURE_PLUGIN_V2_FORMATS: frozenset[str] = frozenset({
-    "ole2",
-    "pdf_complex",
-    "pdf_scanned",
+    "7z",
     "eml",
     "mbox",
     "rtf",
     "epub",
+})
+OFFICIAL_PLUGIN_V2_FORMATS: frozenset[str] = frozenset({
+    "ole2",
+    "pdf_complex",
     "sqlite",
     "parquet",
-    "png",
-    "tiff",
-    "7z",
     "rar",
     "doc",
     "xls",
     "ppt",
     "msg",
 })
-VALID_V2_SUPPORT_TIERS: frozenset[str] = frozenset({"builtin", "future_plugin"})
+FUTURE_PLUGIN_OCR_V2_FORMATS: frozenset[str] = frozenset({
+    "pdf_scanned",
+    "png",
+    "tiff",
+})
+VALID_V2_SUPPORT_TIERS: frozenset[str] = frozenset({"builtin", "official_plugins", "future_plugin_ocr"})
+EXPECTED_22_BUILTIN_EXTRACTORS: frozenset[str] = frozenset({
+    "builtin.text",
+    "builtin.csv",
+    "builtin.json",
+    "builtin.yaml",
+    "builtin.xml",
+    "builtin.html",
+    "builtin.zip",
+    "builtin.tar",
+    "builtin.gzip",
+    "builtin.zstd",
+    "builtin.bzip2",
+    "builtin.xlsx",
+    "builtin.docx",
+    "builtin.pptx",
+    "builtin.ods",
+    "builtin.odt",
+    "builtin.odp",
+    "builtin.pdf.fast",
+    "builtin.eml",
+    "builtin.mbox",
+    "builtin.rtf",
+    "builtin.sevenz",
+})
 MAX_CROSS_SPLIT_MINHASH_JACCARD = 0.80
 _MINHASH_NUM_PERM = 128
 _MINHASH_LSH_BANDS = 32
@@ -851,8 +877,10 @@ def _load_v2_format_registry(
 ) -> dict[str, str]:
     """Return `{format_id: support_tier}` combining defaults with extensible FORMAT_REGISTRY."""
     mapping: dict[str, str] = {fmt: "builtin" for fmt in BUILTIN_V2_FORMATS}
-    for fmt in FUTURE_PLUGIN_V2_FORMATS:
-        mapping[fmt] = "future_plugin"
+    for fmt in OFFICIAL_PLUGIN_V2_FORMATS:
+        mapping[fmt] = "official_plugins"
+    for fmt in FUTURE_PLUGIN_OCR_V2_FORMATS:
+        mapping[fmt] = "future_plugin_ocr"
 
     reg = custom_registry
     if reg is None:
@@ -870,14 +898,57 @@ def _load_v2_format_registry(
         for fmt_id, spec in reg.items():
             tier = spec.get("support_tier") if isinstance(spec, dict) else getattr(spec, "support_tier", None)
             if isinstance(fmt_id, str) and fmt_id:
-                mapping[fmt_id] = str(tier or "future_plugin")
+                mapping[fmt_id] = str(tier or "future_plugin_ocr")
     elif isinstance(reg, (list, tuple)):
         for spec in reg:
             fmt_id = spec.get("id") if isinstance(spec, dict) else getattr(spec, "id", None)
             tier = spec.get("support_tier") if isinstance(spec, dict) else getattr(spec, "support_tier", None)
             if isinstance(fmt_id, str) and fmt_id:
-                mapping[fmt_id] = str(tier or "future_plugin")
+                mapping[fmt_id] = str(tier or "future_plugin_ocr")
     return mapping
+
+
+def check_v2_format_registry() -> list[str]:
+    """Verify `gen_documents_v2.FORMAT_REGISTRY` matches 22 built-in extractors and 3 M3a tiers."""
+    errors: list[str] = []
+    try:
+        from .gen_documents_v2 import (  # type: ignore[import-not-found]
+            BUILTIN_EXTRACTOR_IDS,
+            FORMAT_REGISTRY,
+            VALID_SUPPORT_TIERS,
+        )
+    except ImportError:
+        try:
+            from gen_documents_v2 import (  # type: ignore[import-not-found]
+                BUILTIN_EXTRACTOR_IDS,
+                FORMAT_REGISTRY,
+                VALID_SUPPORT_TIERS,
+            )
+        except ImportError:
+            return []
+
+    if set(VALID_SUPPORT_TIERS) != set(VALID_V2_SUPPORT_TIERS):
+        errors.append(
+            f"VALID_SUPPORT_TIERS {sorted(VALID_SUPPORT_TIERS)} != expected {sorted(VALID_V2_SUPPORT_TIERS)}"
+        )
+    if set(BUILTIN_EXTRACTOR_IDS) != set(EXPECTED_22_BUILTIN_EXTRACTORS):
+        missing = sorted(EXPECTED_22_BUILTIN_EXTRACTORS - set(BUILTIN_EXTRACTOR_IDS))
+        extra = sorted(set(BUILTIN_EXTRACTOR_IDS) - EXPECTED_22_BUILTIN_EXTRACTORS)
+        errors.append(
+            f"BUILTIN_EXTRACTOR_IDS count={len(BUILTIN_EXTRACTOR_IDS)} mismatch (missing={missing}, extra={extra})"
+        )
+    ole2_spec = FORMAT_REGISTRY.get("ole2")
+    if ole2_spec is None or ole2_spec.support_tier != "official_plugins":
+        errors.append("FORMAT_REGISTRY['ole2'] must have support_tier='official_plugins'")
+    sevenz_spec = FORMAT_REGISTRY.get("7z")
+    if (
+        sevenz_spec is None
+        or sevenz_spec.support_tier != "builtin"
+        or sevenz_spec.generator_mode != "stdlib_stress"
+        or sevenz_spec.extractor_id != "builtin.sevenz"
+    ):
+        errors.append("FORMAT_REGISTRY['7z'] must be builtin + stdlib_stress + builtin.sevenz")
+    return errors
 
 
 def check_documents_v2(
@@ -1003,6 +1074,7 @@ def run_checks(
     noise_errors, noise_bytes = check_negative_noise(root)
     errors.extend(noise_errors)
     errors.extend(check_documents(root))
+    errors.extend(check_v2_format_registry())
 
     resolved_hosted = hosted_dir if hosted_explicit else (root / ".cache" / "hosted_splits")
     hosted_checked = False

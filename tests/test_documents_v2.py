@@ -6,6 +6,7 @@ import csv
 import email
 import io
 import json
+import lzma
 import sqlite3
 import struct
 import subprocess
@@ -16,6 +17,7 @@ import types
 import unittest
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -27,16 +29,25 @@ if str(REPO_ROOT / "generators") not in sys.path:
 
 from _format_writers import (  # noqa: E402
     OLE2_MAGIC,
+    SEVENZ_MAGIC,
     ZSTD_MAGIC,
     MissingToolError,
+    build_7z_stdlib,
     build_odp_real,
+    build_ole2_escalation_marker,
     build_pdf_complex_real,
     build_pdf_fast_real,
     zstd_compress_rfc8878_raw,
 )
 from _synth import ALL_103_DETECTORS  # noqa: E402
 from _synth_v2 import RUSSIAN_CASES, SURFACE_STRATA  # noqa: E402
-from check_splits import BUILTIN_V2_FORMATS, FUTURE_PLUGIN_V2_FORMATS, check_documents_v2  # noqa: E402
+from check_splits import (  # noqa: E402
+    BUILTIN_V2_FORMATS,
+    FUTURE_PLUGIN_OCR_V2_FORMATS,
+    OFFICIAL_PLUGIN_V2_FORMATS,
+    check_documents_v2,
+    check_v2_format_registry,
+)
 from gen_documents_v2 import (  # noqa: E402
     BUILTIN_EXTRACTOR_IDS,
     FORMAT_REGISTRY,
@@ -48,7 +59,7 @@ from gen_documents_v2 import (  # noqa: E402
     write_documents_v2,
 )
 
-EXPECTED_18_EXTRACTORS: frozenset[str] = frozenset({
+EXPECTED_22_EXTRACTORS: frozenset[str] = frozenset({
     "builtin.text",
     "builtin.csv",
     "builtin.json",
@@ -67,6 +78,10 @@ EXPECTED_18_EXTRACTORS: frozenset[str] = frozenset({
     "builtin.odt",
     "builtin.odp",
     "builtin.pdf.fast",
+    "builtin.eml",
+    "builtin.mbox",
+    "builtin.rtf",
+    "builtin.sevenz",
 })
 
 
@@ -110,11 +125,25 @@ def _decode_rfc8878_raw_frame(frame: bytes) -> bytes:
 
 
 class FormatRegistryTests(unittest.TestCase):
-    def test_registry_covers_18_builtin_extractors_5_encodings_and_future_plugins(self) -> None:
-        self.assertEqual(BUILTIN_EXTRACTOR_IDS, EXPECTED_18_EXTRACTORS)
-        self.assertEqual(len(BUILTIN_EXTRACTOR_IDS), 18)
-        self.assertEqual(FORMAT_REGISTRY["ole2"].support_tier, "future_plugin")
+    def test_registry_covers_22_builtin_extractors_5_encodings_and_3_m3a_tiers(self) -> None:
+        self.assertEqual(VALID_SUPPORT_TIERS, frozenset({"builtin", "official_plugins", "future_plugin_ocr"}))
+        self.assertEqual(BUILTIN_EXTRACTOR_IDS, EXPECTED_22_EXTRACTORS)
+        self.assertEqual(len(BUILTIN_EXTRACTOR_IDS), 22)
+        self.assertEqual(check_v2_format_registry(), [])
+
+        self.assertEqual(FORMAT_REGISTRY["ole2"].support_tier, "official_plugins")
         self.assertEqual(FORMAT_REGISTRY["ole2"].extractor_id, "builtin.ole2")
+        self.assertEqual(FORMAT_REGISTRY["7z"].support_tier, "builtin")
+        self.assertEqual(FORMAT_REGISTRY["7z"].generator_mode, "stdlib_stress")
+        self.assertEqual(FORMAT_REGISTRY["7z"].extractor_id, "builtin.sevenz")
+        for fmt_id, exp_ext in (
+            ("eml", "builtin.eml"),
+            ("mbox", "builtin.mbox"),
+            ("rtf", "builtin.rtf"),
+            ("epub", "builtin.zip"),
+        ):
+            self.assertEqual(FORMAT_REGISTRY[fmt_id].support_tier, "builtin")
+            self.assertEqual(FORMAT_REGISTRY[fmt_id].extractor_id, exp_ext)
 
         for enc_fmt in ("txt_utf8", "txt_cp1251", "txt_koi8r", "txt_win1252", "txt_utf16"):
             self.assertIn(enc_fmt, FORMAT_REGISTRY)
@@ -122,9 +151,11 @@ class FormatRegistryTests(unittest.TestCase):
             self.assertEqual(FORMAT_REGISTRY[enc_fmt].extractor_id, "builtin.text")
 
         self.assertTrue(BUILTIN_V2_FORMATS.issubset(FORMAT_REGISTRY.keys()))
-        self.assertTrue(FUTURE_PLUGIN_V2_FORMATS.issubset(FORMAT_REGISTRY.keys()))
-        self.assertIn("ole2", FUTURE_PLUGIN_V2_FORMATS)
+        self.assertTrue(OFFICIAL_PLUGIN_V2_FORMATS.issubset(FORMAT_REGISTRY.keys()))
+        self.assertTrue(FUTURE_PLUGIN_OCR_V2_FORMATS.issubset(FORMAT_REGISTRY.keys()))
+        self.assertIn("ole2", OFFICIAL_PLUGIN_V2_FORMATS)
         self.assertNotIn("ole2", BUILTIN_V2_FORMATS)
+        self.assertIn("7z", BUILTIN_V2_FORMATS)
 
         for fmt_id, spec in FORMAT_REGISTRY.items():
             self.assertIsInstance(spec, FormatSpec)
@@ -134,7 +165,7 @@ class FormatRegistryTests(unittest.TestCase):
             self.assertIn(spec.generator_mode, VALID_GENERATOR_MODES)
             self.assertTrue(len(spec.archetypes) >= 1, msg=fmt_id)
             if spec.support_tier == "builtin":
-                self.assertIn(spec.extractor_id, EXPECTED_18_EXTRACTORS)
+                self.assertIn(spec.extractor_id, EXPECTED_22_EXTRACTORS)
             if spec.generator_mode == "stdlib_stress":
                 self.assertIsNotNone(spec.stdlib_fn, msg=f"{fmt_id} missing stdlib_fn")
             if spec.generator_mode == "real_writer":
@@ -309,20 +340,27 @@ class DocumentsV2GenerationTests(unittest.TestCase):
             json_utf16 = next(r for r in manifest1 if r["format"] == "json" and r["variant"] == "utf16le")
             self.assertTrue((out1 / json_utf16["rel_path"]).read_bytes().startswith(b"\xFF\xFE"))
 
-            # 9. zst / tzst magic bytes + OLE2 magic bytes + future_plugin binary structures
+            # 9. zst / tzst / 7z magic bytes + valid CFBF+Word97 OLE2 + official/future binary structures
             zst_row = next(r for r in manifest1 if r["format"] == "zst" and r["variant"] == "main")
             tzst_row = next(r for r in manifest1 if r["format"] == "tzst" and r["variant"] == "main")
             self.assertTrue((out1 / zst_row["rel_path"]).read_bytes().startswith(ZSTD_MAGIC))
             self.assertTrue((out1 / tzst_row["rel_path"]).read_bytes().startswith(ZSTD_MAGIC))
 
+            sevenz_row = next(r for r in manifest1 if r["format"] == "7z" and r["archetype"] == "prose" and r["variant"] == "main")
+            self.assertEqual(sevenz_row["support_tier"], "builtin")
+            self.assertEqual(sevenz_row["extractor_id"], "builtin.sevenz")
+            self.assertEqual(sevenz_row["generator_mode"], "stdlib_stress")
+            self.assertTrue((out1 / sevenz_row["rel_path"]).read_bytes().startswith(SEVENZ_MAGIC))
+
             ole2_row = next(r for r in manifest1 if r["format"] == "ole2" and r["variant"] == "main")
-            self.assertEqual(ole2_row["support_tier"], "future_plugin")
+            self.assertEqual(ole2_row["support_tier"], "official_plugins")
             self.assertEqual(ole2_row["extractor_id"], "builtin.ole2")
             ole2_bytes = (out1 / ole2_row["rel_path"]).read_bytes()
             self.assertTrue(ole2_bytes.startswith(OLE2_MAGIC))
+            num_fat = struct.unpack_from("<I", ole2_bytes, 44)[0]
+            self.assertGreaterEqual(num_fat, 1)
             self.assertEqual(struct.unpack_from("<I", ole2_bytes, 60)[0], 0xFFFFFFFE)
             self.assertEqual(struct.unpack_from("<I", ole2_bytes, 68)[0], 0xFFFFFFFE)
-            self.assertEqual(struct.unpack_from("<109I", ole2_bytes, 76), (0xFFFFFFFF,) * 109)
 
             # Spot-check tar/tgz via tarfile
             tar_row = next(r for r in manifest1 if r["format"] == "tar" and r["archetype"] == "prose" and r["variant"] == "main")
@@ -411,13 +449,124 @@ class DocumentsV2GenerationTests(unittest.TestCase):
             tiff_row = next(r for r in manifest1 if r["format"] == "tiff" and r["variant"] == "main")
             self.assertTrue((out1 / tiff_row["rel_path"]).read_bytes().startswith(b"II*\x00"))
 
-            # 10. Missing external CLIs & fixture recorded gracefully as not_generated_missing_tool
+            # 10. Missing external CLIs & fixture recorded gracefully as not_generated_missing_tool (7z is stdlib!)
             missing_rows = [r for r in manifest1 if r["status"] == "not_generated_missing_tool"]
             missing_fmts = {r["format"] for r in missing_rows}
-            self.assertEqual(missing_fmts, {"7z", "rar", "doc", "xls", "ppt", "msg"})
+            self.assertEqual(missing_fmts, {"rar", "doc", "xls", "ppt", "msg"})
             for mr in missing_rows:
                 self.assertTrue(mr["missing_tool"])
                 self.assertFalse((out1 / mr["rel_path"]).exists())
+
+    def test_stdlib_7z_writer_magic_crc_and_lzma2_payload(self) -> None:
+        payload_a = "Сотрудник: Иванов Иван. ИНН: 7707083893.\n".encode("utf-8")
+        payload_b = b"col1,col2\n100,200\n"
+        arc = build_7z_stdlib([
+            ("doc.txt", payload_a),
+            ("nested/", b""),
+            ("empty.txt", b""),
+            ("nested/table.csv", payload_b),
+        ])
+        self.assertTrue(arc.startswith(SEVENZ_MAGIC))
+        self.assertEqual(arc[6:8], b"\x00\x04")
+        start_crc = struct.unpack_from("<I", arc, 8)[0]
+        self.assertEqual(start_crc, zlib.crc32(arc[12:32]) & 0xFFFFFFFF)
+        nh_off, nh_sz, nh_crc = struct.unpack_from("<QQI", arc, 12)
+        header_bytes = arc[32 + nh_off : 32 + nh_off + nh_sz]
+        self.assertEqual(len(header_bytes), nh_sz)
+        self.assertEqual(nh_crc, zlib.crc32(header_bytes) & 0xFFFFFFFF)
+        self.assertEqual(header_bytes[0], 0x01)  # kHeader
+        self.assertIn("doc.txt\x00".encode("utf-16-le"), header_bytes)
+        self.assertIn("nested/table.csv\x00".encode("utf-16-le"), header_bytes)
+
+        packed = arc[32 : 32 + nh_off]
+        unpacked = lzma.decompress(
+            packed,
+            format=lzma.FORMAT_RAW,
+            filters=[{"id": lzma.FILTER_LZMA2, "dict_size": 1 << 20}],
+        )
+        self.assertEqual(unpacked, payload_a + payload_b)
+
+    def test_ole2_cfbf_word97_structure_and_text_extraction(self) -> None:
+        sample_text = "Сотрудник: Петров Пётр. ИНН: 7707083893. Email: test@example.org.\n中文测试记录。\n"
+        ole2 = build_ole2_escalation_marker(sample_text.encode("utf-8"))
+        self.assertTrue(ole2.startswith(OLE2_MAGIC))
+
+        minor, major, byte_order, sec_shift = struct.unpack_from("<HHHH", ole2, 24)
+        self.assertEqual((minor, major, byte_order, sec_shift), (0x003E, 0x0003, 0xFFFE, 9))
+        num_fat, first_dir, _tx, mini_cutoff, first_mini, num_mini, first_difat, num_difat = struct.unpack_from(
+            "<IIIIIIII", ole2, 44
+        )
+        self.assertGreaterEqual(num_fat, 1)
+        self.assertEqual(first_dir, 0)
+        self.assertEqual(mini_cutoff, 4096)
+        self.assertEqual(first_mini, 0xFFFFFFFE)
+        self.assertEqual(num_mini, 0)
+        self.assertEqual(first_difat, 0xFFFFFFFE)
+        self.assertEqual(num_difat, 0)
+
+        def read_sector(sec_id: int) -> bytes:
+            off = 512 + sec_id * 512
+            return ole2[off : off + 512]
+
+        # Reconstruct FAT from DIFAT
+        difat = struct.unpack_from("<109I", ole2, 76)
+        fat: list[int] = []
+        for i in range(num_fat):
+            fat.extend(struct.unpack("<128I", read_sector(difat[i])))
+
+        def read_chain(start_sec: int, size: int) -> bytes:
+            out = bytearray()
+            cur = start_sec
+            visited: set[int] = set()
+            while cur != 0xFFFFFFFE:
+                self.assertNotIn(cur, visited)
+                visited.add(cur)
+                out.extend(read_sector(cur))
+                cur = fat[cur]
+            return bytes(out[:size])
+
+        # Parse Directory sector
+        dir_sec = read_sector(first_dir)
+        entries: dict[str, tuple[int, int, int]] = {}
+        for slot in range(4):
+            base = slot * 128
+            obj_type = dir_sec[base + 66]
+            if obj_type == 0:
+                continue
+            name_len = struct.unpack_from("<H", dir_sec, base + 64)[0]
+            name = dir_sec[base : base + name_len].decode("utf-16-le").rstrip("\x00")
+            start_s, stream_sz = struct.unpack_from("<II", dir_sec, base + 116)
+            entries[name] = (obj_type, start_s, stream_sz)
+
+        self.assertEqual(set(entries.keys()), {"Root Entry", "WordDocument", "1Table"})
+        self.assertNotIn("EncryptedPackage", entries)
+        _, wd_start, wd_len = entries["WordDocument"]
+        _, tbl_start, tbl_len = entries["1Table"]
+        self.assertGreaterEqual(wd_len, 4096)
+        self.assertGreaterEqual(tbl_len, 4096)
+
+        word_doc = read_chain(wd_start, wd_len)
+        table_stm = read_chain(tbl_start, tbl_len)
+
+        w_ident = struct.unpack_from("<H", word_doc, 0)[0]
+        flags = struct.unpack_from("<H", word_doc, 10)[0]
+        fc_clx = struct.unpack_from("<I", word_doc, 0x01A2)[0]
+        lcb_clx = struct.unpack_from("<I", word_doc, 0x01A6)[0]
+        self.assertEqual(w_ident, 0xA5EC)
+        self.assertEqual(flags & 0x0100, 0)  # not encrypted
+        self.assertNotEqual(flags & 0x0200, 0)  # fWhichTblStm = 1 -> 1Table
+        self.assertGreater(lcb_clx, 0)
+
+        clx = table_stm[fc_clx : fc_clx + lcb_clx]
+        self.assertEqual(clx[0], 0x02)  # Pcdt
+        lcb_plc = struct.unpack_from("<I", clx, 1)[0]
+        plc = clx[5 : 5 + lcb_plc]
+        cp0, cp1 = struct.unpack_from("<II", plc, 0)
+        fc_raw = struct.unpack_from("<I", plc, 8 + 2)[0]
+        self.assertEqual(fc_raw & 0x40000000, 0)  # UTF-16LE piece
+        byte_off = fc_raw & 0x3FFFFFFF
+        extracted = word_doc[byte_off : byte_off + (cp1 - cp0) * 2].decode("utf-16-le")
+        self.assertEqual(extracted, sample_text)
 
     def test_zstd_rfc8878_raw_block_fallback_round_trip(self) -> None:
         # Test empty, small (1-byte FCS), medium (2-byte FCS), and multi-block (>128 KiB, 4-byte FCS)
@@ -649,7 +798,7 @@ class DocumentsV2GenerationTests(unittest.TestCase):
             self.assertEqual(check_documents_v2(out), [])
             missing_tools = {r["missing_tool"] for r in manifest if r["status"] == "not_generated_missing_tool"}
             self.assertTrue(
-                {"python-docx", "openpyxl", "odfpy", "reportlab", "pyarrow", "Pillow", "7z", "rar", "soffice"}.issubset(
+                {"python-docx", "openpyxl", "odfpy", "reportlab", "pyarrow", "Pillow", "rar", "soffice"}.issubset(
                     missing_tools
                 )
             )

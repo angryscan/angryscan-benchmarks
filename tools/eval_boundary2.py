@@ -75,7 +75,21 @@ STRUCTURED_TABLE_FORMATS: frozenset[str] = frozenset(
 )
 STRUCTURED_CONFIG_FORMATS: frozenset[str] = frozenset({"json", "jsonl", "yaml", "xml"})
 
-EXPECTED_18_BUILTIN_EXTRACTORS: frozenset[str] = frozenset(
+SUPPORT_TIERS: tuple[str, ...] = ("builtin", "official_plugins", "future_plugin_ocr")
+NEW_BUILTIN_REVEAL_FORMATS: tuple[str, ...] = ("eml", "mbox", "rtf", "7z")
+OFFICIAL_PLUGIN_REVEAL_FORMATS: tuple[str, ...] = (
+    "pdf_complex",
+    "sqlite",
+    "parquet",
+    "ole2",
+    "xls",
+    "doc",
+    "rar",
+    "ppt",
+    "msg",
+)
+
+EXPECTED_22_BUILTIN_EXTRACTORS: frozenset[str] = frozenset(
     {
         "builtin.text",
         "builtin.csv",
@@ -95,6 +109,10 @@ EXPECTED_18_BUILTIN_EXTRACTORS: frozenset[str] = frozenset(
         "builtin.odt",
         "builtin.odp",
         "builtin.pdf.fast",
+        "builtin.eml",
+        "builtin.mbox",
+        "builtin.rtf",
+        "builtin.sevenz",
     }
 )
 
@@ -484,13 +502,13 @@ def _resolve_baseline_kind(entry: dict[str, Any]) -> str:
 
 def _resolve_support_tier(entry: dict[str, Any]) -> str:
     tier = entry.get("support_tier")
-    if tier in ("builtin", "future_plugin"):
+    if tier in SUPPORT_TIERS:
         return str(tier)
     fmt = str(entry.get("format") or "")
     spec = FORMAT_REGISTRY.get(fmt)
-    if spec is not None:
+    if spec is not None and spec.support_tier in SUPPORT_TIERS:
         return spec.support_tier
-    return "future_plugin"
+    return "future_plugin_ocr"
 
 
 @dataclass
@@ -800,6 +818,142 @@ def _run_cli_checked(cli_runner: CliRunner, cmd: list[str], *, context: str) -> 
     return res
 
 
+def _resolve_plugin_bundles(plugin_dir: Path | None) -> list[Path]:
+    """Resolve `--plugin-dir` (directory of `*.adsbundle` or single `.adsbundle` file) to bundle paths."""
+    if plugin_dir is None:
+        return []
+    if plugin_dir.is_file():
+        return [plugin_dir]
+    if plugin_dir.is_dir():
+        bundles = sorted(p for p in plugin_dir.glob("*.adsbundle") if p.is_file())
+        if not bundles:
+            raise FileNotFoundError(f"No *.adsbundle files found in plugin directory: {plugin_dir}")
+        return bundles
+    raise FileNotFoundError(f"Plugin path not found: {plugin_dir}")
+
+
+def _install_plugins_in_workspace(
+    *,
+    angryscan_bin: Path,
+    ws_dir: Path,
+    bundles: Sequence[Path],
+    plugin_pubkey: str | Path | None,
+    cli_runner: CliRunner,
+) -> list[str]:
+    """Install and enable `.adsbundle` packages into a temporary workspace via `angryscan plugin install`."""
+    installed_names: list[str] = []
+    pubkey_str = str(plugin_pubkey).strip() if plugin_pubkey is not None else ""
+    for bundle in bundles:
+        cmd = [
+            str(angryscan_bin),
+            "--workspace",
+            str(ws_dir),
+            "plugin",
+            "install",
+            str(bundle),
+        ]
+        if pubkey_str:
+            cmd.extend(["--pubkey", pubkey_str, "--trust"])
+        cmd.append("--enable")
+        _run_cli_checked(cli_runner, cmd, context=f"angryscan plugin install ({bundle.name})")
+        installed_names.append(bundle.name)
+    return installed_names
+
+
+def _select_reveal_subset(
+    *,
+    generated_entries: Sequence[dict[str, Any]],
+    skipped_rel_paths: set[str],
+    findings_by_rel: dict[str, list[dict[str, Any]]] | None,
+    plugins_enabled: bool,
+) -> list[dict[str, Any]]:
+    """Select a stratified reveal subset across classic builtin, new M3a builtin, and official_plugins."""
+    eligible: list[dict[str, Any]] = []
+    for e in generated_entries:
+        rel = Path(e["rel_path"]).as_posix()
+        if e.get("is_clean_noise", False):
+            continue
+        if rel in skipped_rel_paths:
+            continue
+        exp_len = len(e.get("expected_values") or [])
+        if not (0 < exp_len < REVEAL_MAX_LOCATORS_PER_OBJECT):
+            continue
+        eligible.append(e)
+
+    def _has_findings(entry: dict[str, Any]) -> bool:
+        if findings_by_rel is None:
+            return True
+        rel = Path(entry["rel_path"]).as_posix()
+        return len(findings_by_rel.get(rel, [])) > 0
+
+    selected: list[dict[str, Any]] = []
+    selected_rels: set[str] = set()
+
+    def _pick_first(pred: Callable[[dict[str, Any]], bool], *, require_findings: bool = False) -> bool:
+        # Prefer entries that actually produced findings when findings_by_rel is known.
+        for require_hit in (True, False):
+            if require_findings and not require_hit:
+                break
+            for entry in eligible:
+                rel = Path(entry["rel_path"]).as_posix()
+                if rel in selected_rels:
+                    continue
+                if not pred(entry):
+                    continue
+                if require_hit and not _has_findings(entry):
+                    continue
+                selected.append(entry)
+                selected_rels.add(rel)
+                return True
+        return False
+
+    # 1. Classic builtin samples (up to REVEAL_SUBSET_MAX_OBJECTS)
+    classic_count = 0
+    for entry in eligible:
+        if classic_count >= REVEAL_SUBSET_MAX_OBJECTS:
+            break
+        rel = Path(entry["rel_path"]).as_posix()
+        fmt = str(entry.get("format") or "")
+        if _resolve_support_tier(entry) != "builtin" or fmt in NEW_BUILTIN_REVEAL_FORMATS:
+            continue
+        if rel in selected_rels:
+            continue
+        if findings_by_rel is not None and not _has_findings(entry):
+            continue
+        selected.append(entry)
+        selected_rels.add(rel)
+        classic_count += 1
+
+    # Fallback if findings_by_rel had no classic builtin hits
+    if classic_count == 0:
+        for entry in eligible:
+            if classic_count >= REVEAL_SUBSET_MAX_OBJECTS:
+                break
+            rel = Path(entry["rel_path"]).as_posix()
+            fmt = str(entry.get("format") or "")
+            if _resolve_support_tier(entry) != "builtin" or fmt in NEW_BUILTIN_REVEAL_FORMATS:
+                continue
+            if rel in selected_rels:
+                continue
+            selected.append(entry)
+            selected_rels.add(rel)
+            classic_count += 1
+
+    # 2. New M3a builtin formats (eml, mbox, rtf, 7z): up to 1 per format
+    for fmt in NEW_BUILTIN_REVEAL_FORMATS:
+        _pick_first(lambda e, f=fmt: _resolve_support_tier(e) == "builtin" and str(e.get("format") or "") == f)
+
+    # 3. Official plugin formats when --plugin-dir is active: up to 1 per format with findings
+    if plugins_enabled:
+        for fmt in OFFICIAL_PLUGIN_REVEAL_FORMATS:
+            _pick_first(
+                lambda e, f=fmt: _resolve_support_tier(e) == "official_plugins" and str(e.get("format") or "") == f,
+                require_findings=True,
+            )
+
+    return selected
+
+
 def _run_reveal_sanity_check(
     *,
     angryscan_bin: Path,
@@ -807,28 +961,49 @@ def _run_reveal_sanity_check(
     documents_dir: Path,
     generated_entries: Sequence[dict[str, Any]],
     skipped_rel_paths: set[str],
+    findings_by_rel: dict[str, list[dict[str, Any]]] | None = None,
+    plugin_bundles: Sequence[Path] = (),
+    plugin_pubkey: str | Path | None = None,
     profile_toml: Path,
     pack_flags: Sequence[str],
     pubkey_flags: Sequence[str],
     cli_runner: CliRunner,
 ) -> dict[str, Any]:
     """Run synthetic `--save-store` + `angryscan reveal` consistency check and remove temp store."""
-    candidates = [
-        e
-        for e in generated_entries
-        if _resolve_support_tier(e) == "builtin"
-        and not e.get("is_clean_noise", False)
-        and Path(e["rel_path"]).as_posix() not in skipped_rel_paths
-        and 0 < len(e.get("expected_values") or []) < REVEAL_MAX_LOCATORS_PER_OBJECT
-    ]
-    subset = candidates[:REVEAL_SUBSET_MAX_OBJECTS]
+    subset = _select_reveal_subset(
+        generated_entries=generated_entries,
+        skipped_rel_paths=skipped_rel_paths,
+        findings_by_rel=findings_by_rel,
+        plugins_enabled=bool(plugin_bundles),
+    )
+    selected_by_tier: dict[str, list[str]] = defaultdict(list)
+    for e in subset:
+        selected_by_tier[_resolve_support_tier(e)].append(str(e.get("format") or "unknown"))
+    selected_formats = sorted({str(e.get("format") or "unknown") for e in subset})
+    selected_by_tier_clean = {k: sorted(set(v)) for k, v in sorted(selected_by_tier.items())}
+
     if not subset:
-        return {"enabled": True, "checked_objects": 0, "verified_findings": 0, "consistent": True}
+        return {
+            "enabled": True,
+            "checked_objects": 0,
+            "verified_findings": 0,
+            "selected_formats": [],
+            "selected_by_tier": {},
+            "consistent": True,
+        }
 
     reveal_ws_dir = tmp_dir / "reveal_ws"
     reveal_stream_jsonl = tmp_dir / "reveal_stream.jsonl"
     try:
         create_temp_workspace(reveal_ws_dir)
+        if plugin_bundles:
+            _install_plugins_in_workspace(
+                angryscan_bin=angryscan_bin,
+                ws_dir=reveal_ws_dir,
+                bundles=plugin_bundles,
+                plugin_pubkey=plugin_pubkey,
+                cli_runner=cli_runner,
+            )
         _touch_private_file(reveal_stream_jsonl)
         subset_paths = [str(documents_dir / e["rel_path"]) for e in subset]
         scan_cmd = [
@@ -923,6 +1098,8 @@ def _run_reveal_sanity_check(
             "checked_objects": checked_objects,
             "verified_findings": verified_findings,
             "skipped_over_limit": skipped_over_limit,
+            "selected_formats": selected_formats,
+            "selected_by_tier": selected_by_tier_clean,
             "consistent": True,
         }
     finally:
@@ -1415,7 +1592,7 @@ def _collect_per_file_statuses(
         rel = Path(entry["rel_path"]).as_posix()
         fmt = str(entry.get("format") or "unknown")
         stier = _resolve_support_tier(entry)
-        must_check = (fmt in PER_FILE_CONTROL_FORMATS) or (stier == "future_plugin")
+        must_check = (fmt in PER_FILE_CONTROL_FORMATS) or (stier in ("official_plugins", "future_plugin_ocr"))
         if must_check:
             sk, er = _check_one(rel)
             per_file_status[rel] = (sk, er)
@@ -1463,12 +1640,14 @@ def _score_synthetic_profile(
     rec_baseline_cache: dict[tuple[str, bool], tuple[int, int, int] | None] = {}
     e2e_by_tier: dict[str, _SliceAccumulator] = {
         "builtin": _SliceAccumulator(),
-        "future_plugin": _SliceAccumulator(),
+        "official_plugins": _SliceAccumulator(),
+        "future_plugin_ocr": _SliceAccumulator(),
         "overall": _SliceAccumulator(),
     }
     att_by_tier: dict[str, _SliceAccumulator] = {
         "builtin": _SliceAccumulator(),
-        "future_plugin": _SliceAccumulator(),
+        "official_plugins": _SliceAccumulator(),
+        "future_plugin_ocr": _SliceAccumulator(),
         "overall": _SliceAccumulator(),
     }
     skipped_rels_for_reveal: set[str] = set()
@@ -1639,18 +1818,25 @@ def _score_synthetic_profile(
             seed=seed,
             include_cis=True,
         ),
-        "future_plugin": e2e_by_tier["future_plugin"].summarize(
-            missing_tool_by_fmt=missing_by_tier_fmt["future_plugin"],
+        "official_plugins": e2e_by_tier["official_plugins"].summarize(
+            missing_tool_by_fmt=missing_by_tier_fmt["official_plugins"],
             is_clustered=is_clustered,
             bootstrap_b=bootstrap_b,
             seed=seed + 100,
+            include_cis=True,
+        ),
+        "future_plugin_ocr": e2e_by_tier["future_plugin_ocr"].summarize(
+            missing_tool_by_fmt=missing_by_tier_fmt["future_plugin_ocr"],
+            is_clustered=is_clustered,
+            bootstrap_b=bootstrap_b,
+            seed=seed + 200,
             include_cis=True,
         ),
         "overall": e2e_by_tier["overall"].summarize(
             missing_tool_by_fmt=missing_by_fmt,
             is_clustered=is_clustered,
             bootstrap_b=bootstrap_b,
-            seed=seed + 200,
+            seed=seed + 300,
             include_cis=True,
         ),
     }
@@ -1660,8 +1846,13 @@ def _score_synthetic_profile(
             is_clustered=is_clustered,
             include_cis=False,
         ),
-        "future_plugin": att_by_tier["future_plugin"].summarize(
-            missing_tool_by_fmt=missing_by_tier_fmt["future_plugin"],
+        "official_plugins": att_by_tier["official_plugins"].summarize(
+            missing_tool_by_fmt=missing_by_tier_fmt["official_plugins"],
+            is_clustered=is_clustered,
+            include_cis=False,
+        ),
+        "future_plugin_ocr": att_by_tier["future_plugin_ocr"].summarize(
+            missing_tool_by_fmt=missing_by_tier_fmt["future_plugin_ocr"],
             is_clustered=is_clustered,
             include_cis=False,
         ),
@@ -1673,7 +1864,8 @@ def _score_synthetic_profile(
     }
     det_x_fmt_prof = {
         "builtin": e2e_by_tier["builtin"].detector_x_format_dict(),
-        "future_plugin": e2e_by_tier["future_plugin"].detector_x_format_dict(),
+        "official_plugins": e2e_by_tier["official_plugins"].detector_x_format_dict(),
+        "future_plugin_ocr": e2e_by_tier["future_plugin_ocr"].detector_x_format_dict(),
         "overall": e2e_by_tier["overall"].detector_x_format_dict(),
     }
     return headline_prof, attempted_prof, det_x_fmt_prof, skipped_rels_for_reveal
@@ -1700,6 +1892,8 @@ def _evaluate_synthetic_boundary2(
     seed: int,
     object_telemetry: bool = False,
     include_value_hmac: bool = False,
+    plugin_dir: Path | None = None,
+    plugin_pubkey: str | Path | None = None,
 ) -> dict[str, Any]:
     _check_synthetic_path_guard(manifest_path, label="--manifest")
     _check_synthetic_path_guard(documents_dir, label="--documents-dir")
@@ -1712,6 +1906,7 @@ def _evaluate_synthetic_boundary2(
     if not is_mocked_cli and not angryscan_bin.is_file():
         raise FileNotFoundError(f"angryscan binary not found: {angryscan_bin}")
 
+    plugin_bundles = _resolve_plugin_bundles(plugin_dir)
     resolved_pack_files, resolved_pubkey_files, pack_flags, pubkey_flags = _resolve_pack_and_pubkey_flags(
         packs=packs,
         pubkeys=pubkeys,
@@ -1755,12 +1950,21 @@ def _evaluate_synthetic_boundary2(
     reveal_check_report: dict[str, Any] = {"enabled": bool(check_reveal)}
     canonical_record_baseline_status = "ready" if record_scanner is not None else "not_needed"
 
+    installed_bundle_names: list[str] = []
     tmp_dir_obj = tempfile.TemporaryDirectory(prefix="ads_eval_b2_")
     tmp_dir = Path(tmp_dir_obj.name)
     _chmod_0700(tmp_dir)
     try:
         ws_dir = tmp_dir / "ws"
         create_temp_workspace(ws_dir)
+        if plugin_bundles:
+            installed_bundle_names = _install_plugins_in_workspace(
+                angryscan_bin=angryscan_bin,
+                ws_dir=ws_dir,
+                bundles=plugin_bundles,
+                plugin_pubkey=plugin_pubkey,
+                cli_runner=cli_runner,
+            )
         profiles_dir = tmp_dir / "profiles"
         profiles_dir.mkdir(parents=True, exist_ok=True)
         _chmod_0700(profiles_dir)
@@ -1940,6 +2144,9 @@ def _evaluate_synthetic_boundary2(
                         documents_dir=documents_dir,
                         generated_entries=generated_entries,
                         skipped_rel_paths=skipped_rels_for_reveal,
+                        findings_by_rel=findings_by_rel,
+                        plugin_bundles=plugin_bundles,
+                        plugin_pubkey=plugin_pubkey,
                         profile_toml=profile_toml,
                         pack_flags=pack_flags,
                         pubkey_flags=pubkey_flags,
@@ -1992,7 +2199,7 @@ def _evaluate_synthetic_boundary2(
             "by_format": dict(sorted(missing_by_fmt.items())),
         },
         "coverage": {
-            "builtin_extractors_expected": len(BUILTIN_EXTRACTOR_IDS or EXPECTED_18_BUILTIN_EXTRACTORS),
+            "builtin_extractors_expected": len(BUILTIN_EXTRACTOR_IDS or EXPECTED_22_BUILTIN_EXTRACTORS),
             "builtin_extractors_seen": builtin_extractors_seen,
             "encodings_seen": encodings_seen,
         },
@@ -2001,10 +2208,18 @@ def _evaluate_synthetic_boundary2(
     if object_telemetry:
         syn_diagnostics["object_telemetry"] = telemetry_profiles
 
+    plugin_meta = {
+        "enabled": bool(installed_bundle_names),
+        "bundle_count": len(installed_bundle_names),
+        "bundles_installed": list(installed_bundle_names),
+        "pubkey_provided": bool(plugin_pubkey is not None and str(plugin_pubkey).strip()),
+    }
+
     return {
         "boundary": "boundary_2",
         "tier": "synthetic",
         "include_value_hmac": bool(include_value_hmac),
+        "plugins": plugin_meta,
         "bootstrap_b": bootstrap_b,
         "seed": seed,
         **provenance,
@@ -2031,6 +2246,8 @@ def _evaluate_protected_external_boundary2(
     registry_path: Path,
     object_telemetry: bool = False,
     include_value_hmac: bool = False,
+    plugin_dir: Path | None = None,
+    plugin_pubkey: str | Path | None = None,
 ) -> dict[str, Any]:
     if not external_dir.exists():
         raise FileNotFoundError(f"External corpus path not found: {external_dir}")
@@ -2039,6 +2256,7 @@ def _evaluate_protected_external_boundary2(
     if not is_mocked_cli and not angryscan_bin.is_file():
         raise FileNotFoundError(f"angryscan binary not found: {angryscan_bin}")
 
+    plugin_bundles = _resolve_plugin_bundles(plugin_dir)
     resolved_pack_files, _, pack_flags, pubkey_flags = _resolve_pack_and_pubkey_flags(
         packs=packs,
         pubkeys=pubkeys,
@@ -2060,12 +2278,21 @@ def _evaluate_protected_external_boundary2(
     locator_profiles: dict[str, Any] = {}
     telemetry_profiles: dict[str, Any] = {}
 
+    installed_bundle_names: list[str] = []
     tmp_dir_obj = tempfile.TemporaryDirectory(prefix="ads_eval_b2_prot_")
     tmp_dir = Path(tmp_dir_obj.name)
     _chmod_0700(tmp_dir)
     try:
         ws_dir = tmp_dir / "ws"
         create_temp_workspace(ws_dir)
+        if plugin_bundles:
+            installed_bundle_names = _install_plugins_in_workspace(
+                angryscan_bin=angryscan_bin,
+                ws_dir=ws_dir,
+                bundles=plugin_bundles,
+                plugin_pubkey=plugin_pubkey,
+                cli_runner=cli_runner,
+            )
         profiles_dir = tmp_dir / "profiles"
         profiles_dir.mkdir(parents=True, exist_ok=True)
         _chmod_0700(profiles_dir)
@@ -2259,6 +2486,13 @@ def _evaluate_protected_external_boundary2(
     if object_telemetry:
         prot_diagnostics["object_telemetry"] = telemetry_profiles
 
+    plugin_meta = {
+        "enabled": bool(installed_bundle_names),
+        "bundle_count": len(installed_bundle_names),
+        "bundles_installed": list(installed_bundle_names),
+        "pubkey_provided": bool(plugin_pubkey is not None and str(plugin_pubkey).strip()),
+    }
+
     return {
         "boundary": "boundary_2",
         "tier": tier,
@@ -2268,6 +2502,7 @@ def _evaluate_protected_external_boundary2(
         "protected_mode": True,
         "include_raw_values": False,
         "include_value_hmac": bool(include_value_hmac),
+        "plugins": plugin_meta,
         "no_store": True,
         "external_target_redacted": redactor.hmac_span(str(external_dir).encode("utf-8"))[:16],
         **provenance,
@@ -2304,6 +2539,8 @@ def evaluate_boundary2(
     seed: int = DEFAULT_SEED,
     object_telemetry: bool = False,
     include_value_hmac: bool = False,
+    plugin_dir: Path | None = None,
+    plugin_pubkey: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run Boundary 2 evaluation in `synthetic` or protected `tier_a`/`tier_c` mode."""
     if bootstrap_b < 1000:
@@ -2336,6 +2573,8 @@ def evaluate_boundary2(
             registry_path=registry_path,
             object_telemetry=object_telemetry,
             include_value_hmac=include_value_hmac,
+            plugin_dir=plugin_dir,
+            plugin_pubkey=plugin_pubkey,
         )
 
     if external_dir is not None:
@@ -2364,6 +2603,8 @@ def evaluate_boundary2(
         seed=seed,
         object_telemetry=object_telemetry,
         include_value_hmac=include_value_hmac,
+        plugin_dir=plugin_dir,
+        plugin_pubkey=plugin_pubkey,
     )
 
 
@@ -2399,7 +2640,9 @@ def format_text_report(report: dict[str, Any]) -> str:
     ]
     profiles = report["headline"]["profiles"]
     for prof_name in ("balanced", "high_recall"):
-        for stier in ("builtin", "future_plugin"):
+        for stier in SUPPORT_TIERS:
+            if stier not in profiles[prof_name]:
+                continue
             s = profiles[prof_name][stier]
             m = s["micro"]
             nz = s["noise"]
@@ -2527,6 +2770,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Pass --include-value-hmac to angryscan scan (opt-in keyed HMAC without raw PII).",
     )
     parser.add_argument(
+        "--plugin-dir",
+        type=Path,
+        default=None,
+        help="Optional directory of signed *.adsbundle files (or single .adsbundle file) to install in temp workspace.",
+    )
+    parser.add_argument(
+        "--plugin-pubkey",
+        type=str,
+        default=None,
+        help="Optional Ed25519 hex public key or .pub file passed to `angryscan plugin install --pubkey --trust`.",
+    )
+    parser.add_argument(
         "--bootstrap-b",
         type=int,
         default=DEFAULT_BOOTSTRAP_B,
@@ -2583,6 +2838,8 @@ def main(argv: list[str] | None = None) -> int:
             seed=args.seed,
             object_telemetry=args.object_telemetry,
             include_value_hmac=args.include_value_hmac,
+            plugin_dir=args.plugin_dir,
+            plugin_pubkey=args.plugin_pubkey,
         )
     except PrivacyPolicyError as exc:
         print(f"privacy error: {exc}", file=sys.stderr)

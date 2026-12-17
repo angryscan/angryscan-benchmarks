@@ -608,9 +608,9 @@ class CheckSplitsV2Tests(unittest.TestCase):
                     "expected_values": [{"detector_key": "pii.email", "value": "a@example.com"}],
                 },
                 {
-                    "rel_path": "7z/doc_01.7z",
-                    "format": "7z",
-                    "support_tier": "future_plugin",
+                    "rel_path": "rar/doc_01.rar",
+                    "format": "rar",
+                    "support_tier": "official_plugins",
                     "status": "not_generated_missing_tool",
                     "expected_counts_by_detector": {"pii.email": 1},
                     "expected_values": [{"detector_key": "pii.email", "value": "a@example.com"}],
@@ -618,7 +618,7 @@ class CheckSplitsV2Tests(unittest.TestCase):
                 {
                     "rel_path": "doc/doc_01.doc",
                     "format": "doc",
-                    "support_tier": "future_plugin",
+                    "support_tier": "official_plugins",
                     "status": "not_generated_missing_tool",
                 },
             ]
@@ -632,12 +632,12 @@ class CheckSplitsV2Tests(unittest.TestCase):
             self.assertTrue(ok, msg=f"Unexpected errors: {errs}")
             self.assertTrue(stats["documents_v2_checked"])
 
-            # Extensible custom FORMAT_REGISTRY accepts new future_plugin format
+            # Extensible custom FORMAT_REGISTRY accepts new official_plugins format
             custom_entries = manifest_entries + [
                 {
                     "rel_path": "avro/doc_01.avro",
                     "format": "avro",
-                    "support_tier": "future_plugin",
+                    "support_tier": "official_plugins",
                     "status": "not_generated_missing_tool",
                 }
             ]
@@ -647,7 +647,7 @@ class CheckSplitsV2Tests(unittest.TestCase):
             )
             self.assertNotEqual(check_documents_v2(v2_dir), [])
             self.assertEqual(
-                check_documents_v2(v2_dir, format_registry={"avro": {"support_tier": "future_plugin"}}),
+                check_documents_v2(v2_dir, format_registry={"avro": {"support_tier": "official_plugins"}}),
                 [],
             )
 
@@ -656,7 +656,7 @@ class CheckSplitsV2Tests(unittest.TestCase):
                 {
                     "rel_path": "bogus/doc_01.bogus",
                     "format": "totally_unknown_fmt",
-                    "support_tier": "future_plugin",
+                    "support_tier": "future_plugin_ocr",
                     "status": "not_generated_missing_tool",
                 }
             ]
@@ -667,7 +667,7 @@ class CheckSplitsV2Tests(unittest.TestCase):
             self.assertTrue(
                 any(
                     "unknown format 'totally_unknown_fmt'" in e
-                    for e in check_documents_v2(v2_dir, format_registry={"avro": {"support_tier": "future_plugin"}})
+                    for e in check_documents_v2(v2_dir, format_registry={"avro": {"support_tier": "official_plugins"}})
                 )
             )
 
