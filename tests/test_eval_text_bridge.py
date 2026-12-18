@@ -18,6 +18,7 @@ if str(REPO_ROOT / "tools") not in sys.path:
 if str(REPO_ROOT / "tests") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "tests"))
 
+import build_baseline_report  # noqa: E402
 import calibrate_ner_llr  # noqa: E402
 import eval_boundary1  # noqa: E402
 import eval_boundary2  # noqa: E402
@@ -816,6 +817,335 @@ class CalibrateNerLlrFirewallAndMathTests(unittest.TestCase):
         self.assertEqual(out["detectors"]["us.full_name"]["pi_cal"], shared_pi)
         self.assertTrue(out["negative_noise_gate_passed"])
         self.assertEqual(out["negative_noise_fp"], 0)
+
+
+class BuildBaselineReportM3bTests(unittest.TestCase):
+    def test_plugin_cli_args_forwarding_and_validation(self) -> None:
+        args = build_baseline_report.build_plugin_cli_args(
+            plugin_dirs=["/home/user/.cache/bundles/ads-analyzer-onnx-ner.adsbundle"],
+            plugin_pubkeys=["/home/user/.cache/keys/verifying.pub.hex"],
+            plugin_configs=[
+                'ads-analyzer-onnx-ner={"org_mode":"boost","max_concurrent_inferences":1}',
+                'ads-analyzer-onnx-ner={"loc_mode":"boost"}',
+            ],
+        )
+        self.assertEqual(
+            args,
+            [
+                "--plugin-dir",
+                "/home/user/.cache/bundles/ads-analyzer-onnx-ner.adsbundle",
+                "--plugin-pubkey",
+                "/home/user/.cache/keys/verifying.pub.hex",
+                "--plugin-config",
+                'ads-analyzer-onnx-ner={"org_mode":"boost","max_concurrent_inferences":1}',
+                "--plugin-config",
+                'ads-analyzer-onnx-ner={"loc_mode":"boost"}',
+            ],
+        )
+        with self.assertRaises(ValueError):
+            build_baseline_report.build_plugin_cli_args(plugin_configs=["missing_equals"])
+        with self.assertRaises(ValueError):
+            build_baseline_report.build_plugin_cli_args(plugin_configs=["ads-analyzer-onnx-ner=[1,2]"])
+
+    def test_m3b_baseline_report_rendering_gates_and_zero_host_path_or_pii_leak(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            def _make_b1(
+                *,
+                f1: float,
+                ov_f1: float,
+                fp: int,
+                plugins_enabled: bool,
+                org_mode: str | None = None,
+                conc: int | None = None,
+                peak_rss: float = 108.0,
+                delta_rss: float | None = None,
+                mib_s: float = 1.5,
+                docs_s: float = 100.0,
+            ) -> dict[str, Any]:
+                cfgs: list[str] = []
+                if org_mode is not None:
+                    cfg_obj: dict[str, Any] = {"org_mode": org_mode}
+                    if conc is not None:
+                        cfg_obj["max_concurrent_inferences"] = conc
+                    cfgs.append(f"ads-analyzer-onnx-ner={json.dumps(cfg_obj)}")
+                return {
+                    "boundary": "boundary_1",
+                    "headline": {
+                        "profiles": {
+                            "balanced": {
+                                "exact": {"micro": {"tp": 100, "fp": fp, "fn": 10, "precision": f1, "recall": f1, "f1": f1}, "macro_supported": {"recall": f1}},
+                                "overlap": {"micro": {"tp": 105, "fp": fp, "fn": 5, "precision": ov_f1, "recall": ov_f1, "f1": ov_f1}},
+                            },
+                            "high_recall": {
+                                "exact": {"micro": {"tp": 102, "fp": fp + 2, "fn": 8, "precision": f1, "recall": f1, "f1": f1}, "macro_supported": {"recall": f1}},
+                                "overlap": {"micro": {"tp": 106, "fp": fp + 2, "fn": 4, "precision": ov_f1, "recall": ov_f1, "f1": ov_f1}},
+                            },
+                        }
+                    },
+                    "telemetry": {
+                        "backend": "eval_text",
+                        "no_analyzers": not plugins_enabled,
+                        "plugins_enabled": plugins_enabled,
+                        "plugin_configs": cfgs,
+                        "peak_rss_mib": peak_rss,
+                        "baseline_rss_mib": 108.0 if plugins_enabled else None,
+                        "delta_ml_rss_mib": delta_rss,
+                        "throughput_mib_per_s": mib_s,
+                        "docs_per_s": docs_s,
+                        "plugin_faults": [],
+                    },
+                    "raw_value": "SECRET_RAW_PII_DO_NOT_LEAK",
+                    "text": "Иван Иванович Петров, ИНН 7707083893",
+                    "packs_sha256": {"ads.pii.ru.adspack": "aa" * 32},
+                    "python_env_lock_sha256": "stdlib-only",
+                }
+
+            b1_pure_nerel = tmp_path / "b1_pure_nerel.json"
+            b1_boost_nerel = tmp_path / "b1_boost_nerel.json"
+            b1_boost_c2_tab = tmp_path / "b1_boost_c2_tab.json"
+            b1_stand_nerel = tmp_path / "b1_stand_nerel.json"
+            b1_boost_noise = tmp_path / "b1_boost_noise.json"
+            b1_pure_nerel.write_text(json.dumps(_make_b1(f1=0.2375, ov_f1=0.24, fp=26, plugins_enabled=False)), encoding="utf-8")
+            b1_boost_nerel.write_text(json.dumps(_make_b1(f1=0.6578, ov_f1=0.6813, fp=139, plugins_enabled=True, org_mode="boost", conc=1, peak_rss=196.1, delta_rss=88.1, mib_s=0.15, docs_s=50.5)), encoding="utf-8")
+            b1_boost_c2_tab.write_text(json.dumps(_make_b1(f1=0.7264, ov_f1=0.8393, fp=172, plugins_enabled=True, org_mode="boost", conc=2, peak_rss=227.3, delta_rss=119.3, mib_s=0.07, docs_s=13.8)), encoding="utf-8")
+            b1_stand_nerel.write_text(json.dumps(_make_b1(f1=0.7750, ov_f1=0.8222, fp=365, plugins_enabled=True, org_mode="standalone", conc=1, peak_rss=192.3, delta_rss=84.3, mib_s=0.14, docs_s=50.3)), encoding="utf-8")
+            b1_boost_noise.write_text(json.dumps(_make_b1(f1=1.0, ov_f1=1.0, fp=0, plugins_enabled=True, org_mode="boost", conc=1, peak_rss=202.8, delta_rss=94.8, mib_s=0.06, docs_s=63.4)), encoding="utf-8")
+
+            b2_ner = tmp_path / "b2_ner.json"
+            b2_ner.write_text(
+                json.dumps(
+                    {
+                        "boundary": "boundary_2",
+                        "headline": {
+                            "profiles": {
+                                "balanced": {
+                                    "builtin": {"micro": {"precision": 0.935, "recall": 0.661, "f1": 0.775}, "noise": {"fp_per_raw_file_mib": 175.0}},
+                                },
+                                "high_recall": {
+                                    "builtin": {"micro": {"precision": 0.924, "recall": 0.749, "f1": 0.827}, "noise": {"fp_per_raw_file_mib": 236.0}},
+                                },
+                            }
+                        },
+                        "diagnostics": {
+                            "attempted_only": {
+                                "balanced": {"builtin": {"micro": {"precision": 0.935, "recall": 0.661, "f1": 0.775}}},
+                                "high_recall": {"builtin": {"micro": {"precision": 0.924, "recall": 0.749, "f1": 0.827}}},
+                            },
+                            "reveal_check": {
+                                "enabled": True,
+                                "consistent": True,
+                                "checked_objects": 9,
+                                "verified_findings": 518,
+                            },
+                            "locator_summary": {
+                                "balanced": {
+                                    "total_findings": 6658,
+                                    "valid_locator_count": 6658,
+                                    "missing_or_empty_count": 0,
+                                    "unrecognized_count": 0,
+                                    "segment_kind_counts": {"utf8_span": 51, "file_byte_range": 5477},
+                                },
+                                "high_recall": {
+                                    "total_findings": 7632,
+                                    "valid_locator_count": 7632,
+                                    "missing_or_empty_count": 0,
+                                    "unrecognized_count": 0,
+                                    "segment_kind_counts": {"utf8_span": 51, "file_byte_range": 6100},
+                                },
+                            },
+                        },
+                        "source_uri": "file:///home/secretuser/private.docx",
+                        "packs_sha256": {"ads.pii.ru.adspack": "aa" * 32},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            ts_docs = tmp_path / "ts_docs.json"
+            ts_docs.write_text(
+                json.dumps(
+                    {
+                        "scan": {
+                            "bin": "/home/secretuser/work/angryscan",
+                            "packs": ["/home/secretuser/.cache/packs-2b"],
+                        },
+                        "summary": {"documents_count": 84, "tp": 196, "fp": 0, "fn": 0, "f1": 1.0},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            prev_m3a = tmp_path / "prev_m3a.json"
+            prev_m3a.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "m3a-baseline-v1",
+                        "boundary1": {"nerel_v1_1_holdout": _make_b1(f1=0.2375, ov_f1=0.24, fp=26, plugins_enabled=False)},
+                        "boundary2": {
+                            "stdlib_stress": {
+                                "headline": {
+                                    "profiles": {
+                                        "balanced": {"builtin": {"micro": {"precision": 0.956, "recall": 0.667, "f1": 0.786}, "noise": {"fp_per_raw_file_mib": 115.0}}},
+                                        "high_recall": {"builtin": {"micro": {"precision": 0.943, "recall": 0.755, "f1": 0.838}, "noise": {"fp_per_raw_file_mib": 174.0}}},
+                                    }
+                                }
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # Inject distinct per-profile telemetry on b1_boost_nerel to verify F2
+            b1_boost_nerel_obj = json.loads(b1_boost_nerel.read_text(encoding="utf-8"))
+            b1_boost_nerel_obj["telemetry"]["peak_rss_mib_by_profile"] = {"balanced": 190.5, "high_recall": 196.1}
+            b1_boost_nerel_obj["telemetry"]["throughput_by_profile"] = {
+                "balanced": {"throughput_mib_per_s": 0.15, "docs_per_s": 50.5},
+                "high_recall": {"throughput_mib_per_s": 0.11, "docs_per_s": 37.2},
+            }
+            b1_boost_nerel.write_text(json.dumps(b1_boost_nerel_obj), encoding="utf-8")
+
+            out_json = tmp_path / "m3b-out.json"
+            out_md = tmp_path / "m3b-out.md"
+            rc = build_baseline_report.main(
+                [
+                    "--b1", f"nerel_v1_1_holdout={b1_pure_nerel}",
+                    "--b1", f"nerel_v1_1_holdout__ner_boost_c1={b1_boost_nerel}",
+                    "--b1", f"tab_holdout__ner_boost_c2={b1_boost_c2_tab}",
+                    "--b1", f"nerel_v1_1_holdout__ner_standalone_c1={b1_stand_nerel}",
+                    "--b1", f"negative_noise__ner_boost_c1={b1_boost_noise}",
+                    "--b2", f"stdlib_stress_ner_boost={b2_ner}",
+                    "--tier-s", f"documents={ts_docs}",
+                    "--prev-baseline", str(prev_m3a),
+                    "--schema-version", "m3b-ner-baseline-v1",
+                    "--title", "M3b ML NER & Plugin Evaluation",
+                    "--plugin-dir", "/home/secretuser/.cache/bundles/ads-analyzer-onnx-ner.adsbundle",
+                    "--plugin-pubkey", "/home/secretuser/.cache/keys/verifying.pub.hex",
+                    "--plugin-config", 'ads-analyzer-onnx-ner={"org_mode":"boost","max_concurrent_inferences":1}',
+                    "--plugin-config", 'ads-analyzer-onnx-ner={"loc_mode":"boost"}',
+                    "--model-info", '{"model_id":"rubert-tiny2-ner-int8-v1","size_mb":27.9,"license":"MIT","holdout_overlap":0}',
+                    "--out-json", str(out_json),
+                    "--out-md", str(out_md),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            raw_json_text = out_json.read_text(encoding="utf-8")
+            raw_md_text = out_md.read_text(encoding="utf-8")
+            data = json.loads(raw_json_text)
+
+            # Privacy & zero host path checks
+            for forbidden in ("SECRET_RAW_PII_DO_NOT_LEAK", "Иван Иванович", "/home/secretuser"):
+                self.assertNotIn(forbidden, raw_json_text)
+                self.assertNotIn(forbidden, raw_md_text)
+
+            self.assertEqual(data["comparison"]["label"], "M3a -> M3b")
+            # F4: Boundary 2 _ner_boost resolves against stdlib_stress in comparison
+            self.assertIn("stdlib_stress_ner_boost", data["comparison"]["boundary2"])
+            self.assertEqual(
+                data["comparison"]["boundary2"]["stdlib_stress_ner_boost"]["balanced/builtin"]["prev_suite"],
+                "stdlib_stress",
+            )
+            # F1: Repeated --plugin-config for same plugin_id merges keys instead of overwriting
+            merged_cfg = data["reproducibility"]["plugin_options"]["plugin_configs"]["ads-analyzer-onnx-ner"]
+            self.assertEqual(merged_cfg, {"org_mode": "boost", "max_concurrent_inferences": 1, "loc_mode": "boost"})
+            self.assertEqual(data["reproducibility"]["plugin_options"]["plugin_names"], ["ads-analyzer-onnx-ner.adsbundle"])
+            self.assertTrue(data["reproducibility"]["plugin_options"]["pubkey_provided"])
+            gates = data["m3b_ner_summary"]["gates"]
+            self.assertTrue(gates["pure_rust_zero_regression"])
+            self.assertEqual(gates["negative_noise_boost_balanced_fp"], 0)
+            self.assertTrue(gates["negative_noise_boost_fp_zero"])
+            self.assertAlmostEqual(gates["max_delta_ml_rss_mib"], 119.3, places=2)
+            self.assertTrue(gates["delta_ml_rss_within_budget"])
+            self.assertTrue(gates["boundary2_reveal_consistent"])
+            self.assertTrue(gates["boundary2_utf8_span_unrecognized_zero"])
+            self.assertEqual(gates["boundary2_utf8_span_total"], 102)
+
+            # F5: Boundary 1 heading includes angryscan eval-text for M3b
+            self.assertIn("## 1. Boundary 1 (`libangryscan.so` C-ABI / `angryscan eval-text`)", raw_md_text)
+            # F2: Distinct per-profile RSS and throughput in Markdown rows
+            self.assertIn("| `nerel_v1_1_holdout__ner_boost_c1` | `ml_ner` | `boost` | `1` | `balanced` | 0.6578 / 0.6578 / 0.6578 | 0.6813 / 0.6813 / 0.6813 | 190.5000 | 82.5000 | 0.1500 | 50.5000 |", raw_md_text)
+            self.assertIn("| `nerel_v1_1_holdout__ner_boost_c1` | `ml_ner` | `boost` | `1` | `high_recall` | 0.6578 / 0.6578 / 0.6578 | 0.6813 / 0.6813 / 0.6813 | 196.1000 | 88.1000 | 0.1100 | 37.2000 |", raw_md_text)
+            self.assertIn("B2 `stdlib_stress_ner_boost`", raw_md_text)
+            self.assertIn("M3a -> M3b", raw_md_text)
+            self.assertIn("rubert-tiny2-ner-int8-v1", raw_md_text)
+            self.assertIn("Utf8Span", raw_md_text)
+            self.assertIn("0.8393", raw_md_text)
+
+    def test_m3b_gates_fail_closed_on_regression_missing_delta_and_multi_noise_runs(self) -> None:
+        # F3: Multiple boost noise runs (fp=3 then fp=0) must NOT overwrite fp=3 with 0.
+        def _noise_rep(fp: int) -> dict[str, Any]:
+            return {
+                "headline": {
+                    "profiles": {
+                        "balanced": {
+                            "exact": {"micro": {"tp": 0, "fp": fp, "fn": 0, "precision": 1.0, "recall": 1.0, "f1": 1.0}},
+                            "overlap": {"micro": {"tp": 0, "fp": fp, "fn": 0, "precision": 1.0, "recall": 1.0, "f1": 1.0}},
+                        }
+                    }
+                },
+                "telemetry": {
+                    "plugins_enabled": True,
+                    "plugin_configs": ['ads-analyzer-onnx-ner={"org_mode":"boost","max_concurrent_inferences":1}'],
+                    "delta_ml_rss_mib": 90.0,
+                },
+            }
+
+        pure_rep = {
+            "headline": {
+                "profiles": {
+                    "balanced": {
+                        "exact": {"micro": {"tp": 10, "fp": 0, "fn": 0, "precision": 1.0, "recall": 1.0, "f1": 1.0}},
+                        "overlap": {"micro": {"tp": 10, "fp": 0, "fn": 0, "precision": 1.0, "recall": 1.0, "f1": 1.0}},
+                    }
+                }
+            },
+            "telemetry": {"plugins_enabled": False},
+        }
+
+        # Case 1: non-zero delta + two noise runs (fp=3, fp=0)
+        summary_reg = build_baseline_report._build_m3b_ner_summary(
+            b1_out={
+                "nerel": pure_rep,
+                "negative_noise__ner_boost_c1": _noise_rep(3),
+                "negative_noise__ner_boost_c2": _noise_rep(0),
+            },
+            b2_out={},
+            comparison={
+                "boundary1": {
+                    "nerel": {
+                        "balanced": {"delta": {"precision": 0.0, "recall": -0.01, "f1": -0.005, "overlap_recall": 0.0}}
+                    }
+                }
+            },
+            model_info=None,
+        )
+        self.assertFalse(summary_reg["gates"]["pure_rust_zero_regression"])
+        self.assertEqual(summary_reg["gates"]["negative_noise_boost_balanced_fp"], 3)
+        self.assertFalse(summary_reg["gates"]["negative_noise_boost_fp_zero"])
+
+        # Case 2: missing / None delta must NOT pass as zero regression
+        summary_missing = build_baseline_report._build_m3b_ner_summary(
+            b1_out={"nerel": pure_rep},
+            b2_out={},
+            comparison={"boundary1": {"nerel": {"balanced": {"delta": {"precision": None, "recall": 0.0, "f1": 0.0}}}}},
+            model_info=None,
+        )
+        self.assertFalse(summary_missing["gates"]["pure_rust_zero_regression"])
+
+        # Case 3: non-zero overlap_recall delta must NOT pass as zero regression
+        summary_ov = build_baseline_report._build_m3b_ner_summary(
+            b1_out={"nerel": pure_rep},
+            b2_out={},
+            comparison={
+                "boundary1": {
+                    "nerel": {"balanced": {"delta": {"precision": 0.0, "recall": 0.0, "f1": 0.0, "overlap_recall": -0.02}}}
+                }
+            },
+            model_info=None,
+        )
+        self.assertFalse(summary_ov["gates"]["pure_rust_zero_regression"])
 
 
 if __name__ == "__main__":
