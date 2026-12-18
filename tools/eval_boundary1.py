@@ -8,11 +8,13 @@ import ctypes
 import fnmatch
 import json
 import math
+import subprocess
 import sys
+import tempfile
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -37,6 +39,7 @@ from _metrics import (  # noqa: E402
     span_iou,
     wilson_ci,
 )
+from build_baseline_report import parse_plugin_config_entry  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # C-ABI Constants (crates/ads-capi-detect/src/runtime.rs)
@@ -84,8 +87,27 @@ DEFAULT_LIB_CANDIDATES: tuple[Path, ...] = (
     DEFAULT_ANGRYSCAN_ROOT / "target" / "release" / "libangryscan.so",
     DEFAULT_ANGRYSCAN_ROOT / "target" / "debug" / "libangryscan.so",
 )
+DEFAULT_BIN_CANDIDATES: tuple[Path, ...] = (
+    DEFAULT_ANGRYSCAN_ROOT / "target" / "release" / "angryscan",
+    DEFAULT_ANGRYSCAN_ROOT / "target" / "debug" / "angryscan",
+)
+MIB_BYTES = 1_048_576.0
 DEFAULT_PACKS_PATH = REPO_ROOT.parent / "angryscan-detectors" / "dist"
 DEFAULT_PUBKEY_PATH = DEFAULT_PACKS_PATH / "ci.pub"
+
+_SEVERITY_NAME_TO_INT: dict[str, int] = {
+    "low": 1,
+    "medium": 2,
+    "high": 3,
+    "critical": 4,
+}
+_VALIDATOR_STRENGTH_NAME_TO_INT: dict[str, int] = {
+    "none": 0,
+    "structuralordictionary": 1,
+    "structural_or_dictionary": 1,
+    "checksumorcrypto": 2,
+    "checksum_or_crypto": 2,
+}
 
 PROFILES: tuple[tuple[str, int], ...] = (
     ("balanced", ADS_PROFILE_BALANCED),
@@ -1042,6 +1064,491 @@ class AngryscanCapi:
 
 
 # ---------------------------------------------------------------------------
+# Subprocess Bridge for `angryscan eval-text` & Cross-Platform RSS Telemetry
+# ---------------------------------------------------------------------------
+
+
+class EvalTextError(RuntimeError):
+    """Error raised when `angryscan eval-text` fails or emits an invalid JSONL response."""
+
+
+def normalize_ru_maxrss_to_mib(
+    raw_rss: int | float,
+    *,
+    unit: str = "auto",
+    platform_name: str | None = None,
+) -> float:
+    """Normalize peak RSS to MiB across Linux (KiB) and macOS/Darwin (bytes).
+
+    - `unit="kib"`: value is already in KiB (e.g. `eval-text` `summary.ru_maxrss_kib`).
+    - `unit="bytes"`: value is in bytes.
+    - `unit="auto"`: raw `getrusage().ru_maxrss` semantics (bytes on macOS/darwin, KiB on Linux/BSD).
+    """
+    val = float(raw_rss)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"raw_rss must be a finite non-negative number, got {raw_rss!r}")
+    norm_unit = unit.strip().lower()
+    if norm_unit == "kib":
+        return val / 1024.0
+    if norm_unit == "bytes":
+        return val / MIB_BYTES
+    if norm_unit == "auto":
+        plat = (platform_name if platform_name is not None else sys.platform).strip().lower()
+        if plat.startswith("darwin"):
+            return val / MIB_BYTES
+        return val / 1024.0
+    raise ValueError(f"Unsupported RSS unit {unit!r}; expected 'auto', 'kib', or 'bytes'")
+
+
+def compute_delta_ml_rss_mib(
+    plugin_peak_rss_mib: float | None,
+    baseline_peak_rss_mib: float | None,
+) -> float | None:
+    """Compute `peak_rss(with_plugin) - peak_rss(--no-analyzers)` in MiB."""
+    if plugin_peak_rss_mib is None or baseline_peak_rss_mib is None:
+        return None
+    return round(float(plugin_peak_rss_mib) - float(baseline_peak_rss_mib), 4)
+
+
+def compute_throughput_metrics(
+    total_bytes: int,
+    total_docs: int,
+    total_scan_ns: int,
+) -> dict[str, float | int | None]:
+    """Compute MiB/s and docs/s throughput from cumulative `scan_ns`."""
+    if total_scan_ns <= 0:
+        return {
+            "total_scan_ns": int(total_scan_ns),
+            "total_input_bytes": int(total_bytes),
+            "throughput_mib_per_s": None,
+            "docs_per_s": None,
+        }
+    elapsed_s = total_scan_ns / 1_000_000_000.0
+    return {
+        "total_scan_ns": int(total_scan_ns),
+        "total_input_bytes": int(total_bytes),
+        "throughput_mib_per_s": round((total_bytes / MIB_BYTES) / elapsed_s, 4),
+        "docs_per_s": round(total_docs / elapsed_s, 4),
+    }
+
+
+def _parse_enum_int(raw: Any, mapping: dict[str, int], default: int = 0) -> int:
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        key = raw.strip().lower()
+        if key in mapping:
+            return mapping[key]
+        try:
+            return int(key)
+        except ValueError:
+            return default
+    return default
+
+
+def parse_eval_text_finding(row: dict[str, Any], *, is_candidate: bool = False) -> ScanFinding:
+    """Parse an `EvalFindingJson` or `CalibrationCandidate` JSON object into `ScanFinding`."""
+    raw_field_idx = row.get("field_index")
+    field_idx = None if raw_field_idx is None else int(raw_field_idx)
+    raw_logit_val = row.get("raw_logit")
+    raw_logit: float | None = None
+    if raw_logit_val is not None:
+        lf = float(raw_logit_val)
+        raw_logit = lf if math.isfinite(lf) else None
+    passed = bool(row.get("passed_threshold", True)) if is_candidate else True
+    survived = (bool(row.get("survived_arbitration", True)) and passed) if is_candidate else True
+    return ScanFinding(
+        detector_key=str(row["detector_key"]),
+        detector_id=int(row.get("detector_id", 0)),
+        field_index=field_idx,
+        start=int(row["start"]),
+        end=int(row["end"]),
+        confidence_bp=int(row.get("confidence_bp", 0)),
+        severity=_parse_enum_int(row.get("severity"), _SEVERITY_NAME_TO_INT, 0),
+        flags=int(row.get("flags", 0)),
+        validator_strength=_parse_enum_int(row.get("validator_strength"), _VALIDATOR_STRENGTH_NAME_TO_INT, 0),
+        raw_logit=raw_logit,
+        passed_threshold=passed,
+        survived_arbitration=survived,
+    )
+
+
+@dataclass(frozen=True)
+class EvalTextProfileResult:
+    """Per-profile findings and optional calibration candidates from `angryscan eval-text`."""
+
+    findings: list[ScanFinding]
+    candidates: list[ScanFinding] | None = None
+
+
+@dataclass(frozen=True)
+class EvalTextDocResult:
+    """Single-document JSONL output from `angryscan eval-text`."""
+
+    doc_id: str
+    scan_ns: int
+    chunk_fallback: bool
+    resource_limit: bool
+    balanced: EvalTextProfileResult | None
+    high_recall: EvalTextProfileResult | None
+    plugin_faults: list[dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class EvalTextSummary:
+    """Final EOF summary record emitted by `angryscan eval-text`."""
+
+    ru_maxrss_kib: int
+    peak_rss_mib: float
+    docs: int
+
+
+def _parse_eval_text_profile(obj: Any) -> EvalTextProfileResult | None:
+    if obj is None:
+        return None
+    if not isinstance(obj, dict):
+        raise EvalTextError(f"Expected profile object in eval-text output, got {type(obj).__name__}")
+    raw_findings = obj.get("findings") or []
+    findings = [parse_eval_text_finding(r, is_candidate=False) for r in raw_findings]
+    raw_cands = obj.get("candidates")
+    candidates = (
+        [parse_eval_text_finding(r, is_candidate=True) for r in raw_cands]
+        if isinstance(raw_cands, list)
+        else None
+    )
+    return EvalTextProfileResult(findings=findings, candidates=candidates)
+
+
+def parse_eval_text_doc_line(raw_line: str) -> EvalTextDocResult:
+    """Parse one document JSONL response line from `angryscan eval-text`."""
+    try:
+        obj = json.loads(raw_line)
+    except json.JSONDecodeError as exc:
+        raise EvalTextError(f"Invalid JSONL document line from eval-text: {exc}") from exc
+    if not isinstance(obj, dict) or "doc_id" not in obj:
+        raise EvalTextError(f"Expected eval-text document object with doc_id, got: {raw_line[:200]!r}")
+    raw_faults = obj.get("plugin_faults")
+    faults = [f for f in raw_faults if isinstance(f, dict)] if isinstance(raw_faults, list) else []
+    return EvalTextDocResult(
+        doc_id=str(obj["doc_id"]),
+        scan_ns=int(obj.get("scan_ns", 0)),
+        chunk_fallback=bool(obj.get("chunk_fallback", False)),
+        resource_limit=bool(obj.get("resource_limit", False)),
+        balanced=_parse_eval_text_profile(obj.get("balanced")),
+        high_recall=_parse_eval_text_profile(obj.get("high_recall")),
+        plugin_faults=faults,
+    )
+
+
+def parse_eval_text_summary_line(raw_line: str) -> EvalTextSummary:
+    """Parse the trailing `{\"type\":\"summary\", ...}` JSONL line from `angryscan eval-text`."""
+    try:
+        obj = json.loads(raw_line)
+    except json.JSONDecodeError as exc:
+        raise EvalTextError(f"Invalid JSONL summary line from eval-text: {exc}") from exc
+    if not isinstance(obj, dict) or obj.get("type") != "summary":
+        raise EvalTextError(f"Expected eval-text summary record, got: {raw_line[:200]!r}")
+    rss_kib = int(obj.get("ru_maxrss_kib", 0))
+    return EvalTextSummary(
+        ru_maxrss_kib=rss_kib,
+        peak_rss_mib=round(normalize_ru_maxrss_to_mib(rss_kib, unit="kib"), 4),
+        docs=int(obj.get("docs", 0)),
+    )
+
+
+def _resolve_default_bin() -> Path:
+    for cand in DEFAULT_BIN_CANDIDATES:
+        if cand.is_file():
+            return cand
+    return DEFAULT_BIN_CANDIDATES[0]
+
+
+def _resolve_eval_text_packs_dir(pack_inputs: Sequence[Path]) -> Path:
+    """Resolve CLI `--packs` argument(s) to a single `--packs-dir` path accepted by `eval-text`."""
+    if not pack_inputs:
+        return DEFAULT_PACKS_PATH
+    if len(pack_inputs) == 1:
+        return pack_inputs[0]
+    parents = {p.parent.resolve() for p in pack_inputs}
+    if len(parents) == 1:
+        parent = pack_inputs[0].parent
+        all_packs = sorted(p.resolve() for p in parent.glob("*.adspack"))
+        given = sorted(p.resolve() for p in pack_inputs)
+        if all_packs == given:
+            return parent
+    raise ValueError(
+        "angryscan eval-text expects a single --packs-dir directory or single .adspack file; "
+        f"got {len(pack_inputs)} distinct paths"
+    )
+
+
+def _merge_plugin_faults(
+    dst: dict[str, dict[str, Any]],
+    incoming: Sequence[dict[str, Any]],
+) -> None:
+    for fault in incoming:
+        pid = str(fault.get("plugin_id") or "")
+        if not pid:
+            continue
+        prev = dst.get(pid)
+        if prev is None:
+            dst[pid] = {
+                "plugin_id": pid,
+                "fault_count": int(fault.get("fault_count", 0)),
+                "disabled_faulted": bool(fault.get("disabled_faulted", False)),
+                "last_error": fault.get("last_error"),
+            }
+        else:
+            prev["fault_count"] = max(int(prev["fault_count"]), int(fault.get("fault_count", 0)))
+            prev["disabled_faulted"] = bool(prev["disabled_faulted"]) or bool(
+                fault.get("disabled_faulted", False)
+            )
+            if fault.get("last_error") is not None:
+                prev["last_error"] = fault.get("last_error")
+
+
+class EvalTextClient:
+    """Persistent JSONL subprocess client for `angryscan eval-text`."""
+
+    def __init__(
+        self,
+        *,
+        angryscan_bin: Path,
+        packs_dir: Path,
+        pubkeys: Sequence[str | Path] = (),
+        profile: str = "balanced",
+        scores: bool = False,
+        no_analyzers: bool = False,
+        plugin_dirs: Sequence[Path] = (),
+        plugin_pubkeys: Sequence[str | Path] = (),
+        plugin_configs: Sequence[str] = (),
+        max_scratch_bytes: int = DEFAULT_SCRATCH_MAX_BYTES,
+        allow_untrusted_packs: bool = False,
+        _proc_override: Any = None,
+    ) -> None:
+        if profile not in ("balanced", "high_recall", "both"):
+            raise ValueError(f"Unsupported eval-text profile {profile!r}")
+        for pcfg in plugin_configs:
+            parse_plugin_config_entry(str(pcfg))
+
+        cmd: list[str] = [str(angryscan_bin)]
+        if allow_untrusted_packs:
+            cmd.append("--allow-untrusted-packs")
+        cmd.extend(["eval-text", "--packs-dir", str(packs_dir), "--profile", profile])
+        for pk in pubkeys:
+            cmd.extend(["--pubkey", str(pk)])
+        if scores:
+            cmd.append("--scores")
+        if no_analyzers:
+            cmd.append("--no-analyzers")
+        else:
+            for pdir in plugin_dirs:
+                cmd.extend(["--plugin-dir", str(pdir)])
+            for ppk in plugin_pubkeys:
+                cmd.extend(["--plugin-pubkey", str(ppk)])
+            for pcfg in plugin_configs:
+                cmd.extend(["--plugin-config", str(pcfg)])
+        cmd.extend(["--max-scratch-bytes", str(int(max_scratch_bytes))])
+
+        self.cmd = cmd
+        self.profile = profile
+        self.scores = scores
+        self._closed = False
+        self._summary: EvalTextSummary | None = None
+        self._stderr_tmp: Any = None
+
+        if _proc_override is not None:
+            self._proc = _proc_override
+        else:
+            if not angryscan_bin.is_file():
+                raise FileNotFoundError(f"angryscan binary not found: {angryscan_bin}")
+            self._stderr_tmp = tempfile.TemporaryFile(mode="w+", encoding="utf-8")
+            try:
+                self._proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=self._stderr_tmp,
+                    text=True,
+                    encoding="utf-8",
+                    bufsize=1,
+                )
+            except Exception:
+                self._stderr_tmp.close()
+                self._stderr_tmp = None
+                raise
+
+    def __enter__(self) -> EvalTextClient:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if exc_type is not None:
+            self.terminate()
+        else:
+            self.close()
+
+    def _read_stderr_safe(self) -> str:
+        if self._stderr_tmp is not None:
+            try:
+                self._stderr_tmp.flush()
+                self._stderr_tmp.seek(0)
+                return str(self._stderr_tmp.read() or "").strip()
+            except Exception:
+                return ""
+        stderr = getattr(self._proc, "stderr", None)
+        if stderr is None:
+            return ""
+        try:
+            return str(stderr.read() or "").strip()
+        except Exception:
+            return ""
+
+    def _close_stderr_safe(self) -> None:
+        if self._stderr_tmp is not None:
+            try:
+                self._stderr_tmp.close()
+            except OSError:
+                pass
+            self._stderr_tmp = None
+        stderr = getattr(self._proc, "stderr", None)
+        if stderr is not None:
+            try:
+                stderr.close()
+            except OSError:
+                pass
+
+    def eval_doc(
+        self,
+        doc_id: str,
+        *,
+        mode: str = "text",
+        text: str | None = None,
+        fields: Sequence[tuple[str, str]] | None = None,
+    ) -> EvalTextDocResult:
+        """Send one document JSONL line and read back its parsed `EvalTextDocResult`."""
+        if self._closed:
+            raise EvalTextError("EvalTextClient is already closed")
+        if mode == "text":
+            payload: dict[str, Any] = {
+                "doc_id": doc_id,
+                "mode": "text",
+                "text": text if text is not None else "",
+            }
+        elif mode == "record":
+            payload = {
+                "doc_id": doc_id,
+                "mode": "record",
+                "fields": [{"name": n, "value": v} for n, v in (fields or ())],
+            }
+        else:
+            raise ValueError(f"Unsupported eval-text mode {mode!r}")
+
+        stdin = self._proc.stdin
+        stdout = self._proc.stdout
+        if stdin is None or stdout is None:
+            raise EvalTextError("eval-text subprocess pipes are unavailable")
+
+        try:
+            stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            stdin.flush()
+        except BrokenPipeError as exc:
+            rc = self._proc.wait()
+            err_msg = self._read_stderr_safe()
+            raise EvalTextError(f"eval-text exited prematurely (rc={rc}): {err_msg}") from exc
+
+        line = stdout.readline()
+        if not line:
+            rc = self._proc.wait()
+            err_msg = self._read_stderr_safe()
+            raise EvalTextError(
+                f"eval-text closed stdout before responding to doc_id={doc_id!r} (rc={rc}): {err_msg}"
+            )
+        res = parse_eval_text_doc_line(line)
+        if res.doc_id != doc_id:
+            raise EvalTextError(
+                f"eval-text doc_id mismatch: sent {doc_id!r}, received {res.doc_id!r}"
+            )
+        return res
+
+    def close(self) -> EvalTextSummary:
+        """Close stdin, read the trailing summary line, and wait for process exit."""
+        if self._closed:
+            return self._summary or EvalTextSummary(ru_maxrss_kib=0, peak_rss_mib=0.0, docs=0)
+        self._closed = True
+        stdin = getattr(self._proc, "stdin", None)
+        stdout = getattr(self._proc, "stdout", None)
+        if stdin is not None:
+            try:
+                stdin.close()
+            except OSError:
+                pass
+        summary_line: str | None = None
+        rc: int | None = None
+        err_msg = ""
+        try:
+            if stdout is not None:
+                for raw_line in stdout:
+                    stripped = raw_line.strip()
+                    if not stripped:
+                        continue
+                    summary_line = stripped
+                    break
+        finally:
+            if stdout is not None:
+                try:
+                    stdout.close()
+                except OSError:
+                    pass
+            try:
+                rc = self._proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                try:
+                    self._proc.terminate()
+                except Exception:
+                    pass
+                try:
+                    rc = self._proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        self._proc.kill()
+                    except Exception:
+                        pass
+                    rc = self._proc.wait()
+            err_msg = self._read_stderr_safe()
+            self._close_stderr_safe()
+        if rc != 0:
+            raise EvalTextError(f"angryscan eval-text failed (exit={rc}): {err_msg}")
+        if summary_line is None:
+            raise EvalTextError(f"angryscan eval-text exited without summary line: {err_msg}")
+        summary = parse_eval_text_summary_line(summary_line)
+        self._summary = summary
+        return summary
+
+    def terminate(self) -> None:
+        """Abort subprocess immediately on error without raising."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if getattr(self._proc, "stdin", None) is not None:
+                self._proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            self._proc.terminate()
+        except Exception:
+            pass
+        try:
+            self._proc.wait(timeout=5)
+        except Exception:
+            try:
+                self._proc.kill()
+            except Exception:
+                pass
+        self._close_stderr_safe()
+
+
+# ---------------------------------------------------------------------------
 # Schema Scope, N:1 Label Groups, and 1:1 Matching Semantics
 # ---------------------------------------------------------------------------
 
@@ -1802,6 +2309,8 @@ def _resolve_record_scope_and_provenance(
     raw_mode = rec.get("schema_scope_mode")
     if raw_mode is not None and str(raw_mode).strip():
         schema_scope_mode = str(raw_mode).strip()
+    elif raw_scope is None and "negative_noise" in (rec.get("tags") or []):
+        schema_scope_mode = "noise_only"
     else:
         schema_scope_mode = str(reg_cfg.get("schema_scope_mode") or "whitelist")
 
@@ -1950,11 +2459,12 @@ def _match_non_surviving_candidates(
     return exact_to_gold, overlap_to_gold, oos_indices
 
 
-def _evaluate_single_document(
-    engine: AngryscanCapi,
+def _evaluate_precomputed_document(
     rec: dict[str, Any],
     *,
     idx: int,
+    profile_findings: dict[str, list[ScanFinding]],
+    profile_non_surviving: dict[str, list[ScanFinding]],
     allow_restricted: bool,
     registry_sources: dict[str, dict[str, Any]],
     eff_label_groups: dict[str, frozenset[str]],
@@ -1994,28 +2504,9 @@ def _evaluate_single_document(
     ctx_level, surface, ctx_group, sub_stratum = _extract_tags_metadata(rec)
     scope_labels = _scope_detectors_for_source(source_id, eff_label_groups)
 
-    profile_findings: dict[str, list[ScanFinding]] = {}
-    profile_non_surviving: dict[str, list[ScanFinding]] = {}
     profile_results: dict[str, dict[str, SliceEvalResult]] = {}
-    use_candidates = score_fh is not None and engine.has_candidates_api
-    for prof_name, prof_code in PROFILES:
-        if use_candidates:
-            all_cands = (
-                engine.scan_text_candidates(text_bytes, prof_code)
-                if medium == "text"
-                else engine.scan_record_candidates(fields_bytes, prof_code)
-            )
-            findings = [c for c in all_cands if c.passed_threshold and c.survived_arbitration]
-            non_surviving = [c for c in all_cands if not (c.passed_threshold and c.survived_arbitration)]
-        else:
-            findings = (
-                engine.scan_text(text_bytes, prof_code)
-                if medium == "text"
-                else engine.scan_record(fields_bytes, prof_code)
-            )
-            non_surviving = []
-        profile_findings[prof_name] = findings
-        profile_non_surviving[prof_name] = non_surviving
+    for prof_name, _ in PROFILES:
+        findings = profile_findings.get(prof_name, [])
         profile_results[prof_name] = {
             slice_name: match_predictions_to_gold(
                 findings,
@@ -2250,6 +2741,57 @@ def _evaluate_single_document(
     return tier, rec_eval_only, split_val, source_id, source_group_id, multi_span_doc
 
 
+def _evaluate_single_document(
+    engine: AngryscanCapi,
+    rec: dict[str, Any],
+    *,
+    idx: int,
+    allow_restricted: bool,
+    registry_sources: dict[str, dict[str, Any]],
+    eff_label_groups: dict[str, frozenset[str]],
+    redactor: EphemeralHmacRedactor,
+    acc: _EvalAccumulator,
+    max_diagnostic_items: int,
+    score_fh: Any,
+) -> tuple[str, bool, str | None, str, str, bool]:
+    medium, fields_bytes, text_bytes, _ = _extract_doc_bytes_and_gold(rec, eff_label_groups)
+    profile_findings: dict[str, list[ScanFinding]] = {}
+    profile_non_surviving: dict[str, list[ScanFinding]] = {}
+    use_candidates = score_fh is not None and engine.has_candidates_api
+    for prof_name, prof_code in PROFILES:
+        if use_candidates:
+            all_cands = (
+                engine.scan_text_candidates(text_bytes, prof_code)
+                if medium == "text"
+                else engine.scan_record_candidates(fields_bytes, prof_code)
+            )
+            findings = [c for c in all_cands if c.passed_threshold and c.survived_arbitration]
+            non_surviving = [c for c in all_cands if not (c.passed_threshold and c.survived_arbitration)]
+        else:
+            findings = (
+                engine.scan_text(text_bytes, prof_code)
+                if medium == "text"
+                else engine.scan_record(fields_bytes, prof_code)
+            )
+            non_surviving = []
+        profile_findings[prof_name] = findings
+        profile_non_surviving[prof_name] = non_surviving
+
+    return _evaluate_precomputed_document(
+        rec,
+        idx=idx,
+        profile_findings=profile_findings,
+        profile_non_surviving=profile_non_surviving,
+        allow_restricted=allow_restricted,
+        registry_sources=registry_sources,
+        eff_label_groups=eff_label_groups,
+        redactor=redactor,
+        acc=acc,
+        max_diagnostic_items=max_diagnostic_items,
+        score_fh=score_fh,
+    )
+
+
 def _build_detector_breakdowns(
     headline_buckets: dict[str, dict[str, _SliceBucket]],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -2316,35 +2858,21 @@ def _summarize_strata_map(
     }
 
 
-def evaluate_boundary1(
-    engine: AngryscanCapi,
+def _finalize_boundary1_report(
     records: Sequence[dict[str, Any]],
     *,
-    pack_paths: Sequence[Path] = (),
-    allow_restricted: bool = False,
-    include_raw_values: bool = False,
-    bootstrap_b: int = DEFAULT_BOOTSTRAP_B,
-    seed: int = DEFAULT_SEED,
-    max_diagnostic_items: int = DEFAULT_MAX_DIAGNOSTIC_ITEMS,
-    label_groups: dict[str, frozenset[str]] | None = None,
-    scores_out_path: Path | None = None,
-    repo_root: Path = REPO_ROOT,
-    angryscan_root: Path = DEFAULT_ANGRYSCAN_ROOT,
-    registry_path: Path = DEFAULT_REGISTRY_PATH,
+    evaluate_doc_fn: Callable[[int, dict[str, Any], EphemeralHmacRedactor, _EvalAccumulator, Any], tuple[str, bool, str | None, str, str, bool]],
+    pack_paths: Sequence[Path],
+    bootstrap_b: int,
+    seed: int,
+    scores_out_path: Path | None,
+    repo_root: Path,
+    angryscan_root: Path,
+    registry_path: Path,
+    plan_detector_count: int | None,
+    chunk_fallback_events: int | Callable[[], int],
+    telemetry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Run dual-profile Boundary 1 evaluation with C-ABI engine and return sanitized report dict."""
-    if bootstrap_b < 1000:
-        raise ValueError(f"bootstrap_b must be >= 1000, got {bootstrap_b}")
-    if include_raw_values:
-        raise PrivacyPolicyError("--include-raw-values is strictly forbidden on Tier A/B/C Boundary 1 data")
-    if not records:
-        raise ValueError("No records to evaluate")
-
-    eff_label_groups = dict(DEFAULT_LABEL_GROUPS)
-    if label_groups:
-        eff_label_groups.update(label_groups)
-    registry_sources = load_registry_sources_config(registry_path)
-
     tiers_seen: set[str] = set()
     eval_only_any = False
     splits_seen: set[str] = set()
@@ -2363,19 +2891,8 @@ def evaluate_boundary1(
 
     try:
         for idx, rec in enumerate(records):
-            tier, rec_eval_only, split_val, source_id, source_group_id, multi_doc = (
-                _evaluate_single_document(
-                    engine,
-                    rec,
-                    idx=idx,
-                    allow_restricted=allow_restricted,
-                    registry_sources=registry_sources,
-                    eff_label_groups=eff_label_groups,
-                    redactor=redactor,
-                    acc=acc,
-                    max_diagnostic_items=max_diagnostic_items,
-                    score_fh=score_fh,
-                )
+            tier, rec_eval_only, split_val, source_id, source_group_id, multi_doc = evaluate_doc_fn(
+                idx, rec, redactor, acc, score_fh
             )
             tiers_seen.add(tier)
             if rec_eval_only:
@@ -2461,7 +2978,7 @@ def evaluate_boundary1(
         },
     }
 
-    return {
+    report: dict[str, Any] = {
         "headline": {
             "profiles": headline_profiles,
             "by_detector_profile_medium": by_detector_profile_medium,
@@ -2473,46 +2990,332 @@ def evaluate_boundary1(
         "clustered": is_clustered,
         "bootstrap_b": bootstrap_b,
         "seed": seed,
-        "plan_detector_count": len(engine.detector_keys),
-        "diagnostics": {
-            "artifact_valid_only": artifact_valid_only,
-            "by_context_level": _summarize_strata_map(
-                acc.ctx_level_buckets, is_clustered=is_clustered, bootstrap_b=bootstrap_b, seed=seed
-            ),
-            "by_context_group": _summarize_strata_map(
-                acc.ctx_group_buckets, is_clustered=is_clustered, bootstrap_b=bootstrap_b, seed=seed
-            ),
-            "by_surface": _summarize_strata_map(
-                acc.surface_buckets, is_clustered=is_clustered, bootstrap_b=bootstrap_b, seed=seed
-            ),
-            "by_sub_stratum": _summarize_strata_map(
-                acc.sub_stratum_buckets, is_clustered=is_clustered, bootstrap_b=bootstrap_b, seed=seed
-            ),
-            "by_source": _summarize_strata_map(
-                acc.source_buckets, is_clustered=is_clustered, bootstrap_b=bootstrap_b, seed=seed
-            ),
-            "out_of_schema_candidates": {
-                "total_count": acc.out_of_schema_total,
-                "truncated": acc.out_of_schema_total > len(acc.out_of_schema_items),
-                "by_profile_detector": {
-                    prof: dict(sorted(det_map.items()))
-                    for prof, det_map in sorted(acc.out_of_schema_counts.items())
-                },
-                "items": acc.out_of_schema_items,
-            },
-            "suppressed_by_out_of_schema": {
-                "total_count": acc.suppressed_by_oos_total,
-                "truncated": acc.suppressed_by_oos_total > len(acc.suppressed_by_oos_items),
-                "items": acc.suppressed_by_oos_items,
-            },
-            "b_hr_summary": {
-                "total_count": sum(acc.b_hr_counts.values()),
-                "by_detector_medium": dict(sorted(acc.b_hr_counts.items())),
-            },
-            "chunk_fallback_events": engine.chunk_fallback_count,
-        },
-        "misses": acc.misses,
+        "plan_detector_count": plan_detector_count,
     }
+    if telemetry is not None:
+        report["telemetry"] = telemetry
+    report["diagnostics"] = {
+        "artifact_valid_only": artifact_valid_only,
+        "by_context_level": _summarize_strata_map(
+            acc.ctx_level_buckets, is_clustered=is_clustered, bootstrap_b=bootstrap_b, seed=seed
+        ),
+        "by_context_group": _summarize_strata_map(
+            acc.ctx_group_buckets, is_clustered=is_clustered, bootstrap_b=bootstrap_b, seed=seed
+        ),
+        "by_surface": _summarize_strata_map(
+            acc.surface_buckets, is_clustered=is_clustered, bootstrap_b=bootstrap_b, seed=seed
+        ),
+        "by_sub_stratum": _summarize_strata_map(
+            acc.sub_stratum_buckets, is_clustered=is_clustered, bootstrap_b=bootstrap_b, seed=seed
+        ),
+        "by_source": _summarize_strata_map(
+            acc.source_buckets, is_clustered=is_clustered, bootstrap_b=bootstrap_b, seed=seed
+        ),
+        "out_of_schema_candidates": {
+            "total_count": acc.out_of_schema_total,
+            "truncated": acc.out_of_schema_total > len(acc.out_of_schema_items),
+            "by_profile_detector": {
+                prof: dict(sorted(det_map.items()))
+                for prof, det_map in sorted(acc.out_of_schema_counts.items())
+            },
+            "items": acc.out_of_schema_items,
+        },
+        "suppressed_by_out_of_schema": {
+            "total_count": acc.suppressed_by_oos_total,
+            "truncated": acc.suppressed_by_oos_total > len(acc.suppressed_by_oos_items),
+            "items": acc.suppressed_by_oos_items,
+        },
+        "b_hr_summary": {
+            "total_count": sum(acc.b_hr_counts.values()),
+            "by_detector_medium": dict(sorted(acc.b_hr_counts.items())),
+        },
+        "chunk_fallback_events": (
+            chunk_fallback_events() if callable(chunk_fallback_events) else chunk_fallback_events
+        ),
+    }
+    report["misses"] = acc.misses
+    return report
+
+
+def evaluate_boundary1(
+    engine: AngryscanCapi,
+    records: Sequence[dict[str, Any]],
+    *,
+    pack_paths: Sequence[Path] = (),
+    allow_restricted: bool = False,
+    include_raw_values: bool = False,
+    bootstrap_b: int = DEFAULT_BOOTSTRAP_B,
+    seed: int = DEFAULT_SEED,
+    max_diagnostic_items: int = DEFAULT_MAX_DIAGNOSTIC_ITEMS,
+    label_groups: dict[str, frozenset[str]] | None = None,
+    scores_out_path: Path | None = None,
+    repo_root: Path = REPO_ROOT,
+    angryscan_root: Path = DEFAULT_ANGRYSCAN_ROOT,
+    registry_path: Path = DEFAULT_REGISTRY_PATH,
+) -> dict[str, Any]:
+    """Run dual-profile Boundary 1 evaluation with C-ABI engine and return sanitized report dict."""
+    if bootstrap_b < 1000:
+        raise ValueError(f"bootstrap_b must be >= 1000, got {bootstrap_b}")
+    if include_raw_values:
+        raise PrivacyPolicyError("--include-raw-values is strictly forbidden on Tier A/B/C Boundary 1 data")
+    if not records:
+        raise ValueError("No records to evaluate")
+
+    eff_label_groups = dict(DEFAULT_LABEL_GROUPS)
+    if label_groups:
+        eff_label_groups.update(label_groups)
+    registry_sources = load_registry_sources_config(registry_path)
+
+    return _finalize_boundary1_report(
+        records,
+        evaluate_doc_fn=lambda idx, rec, redactor, acc, score_fh: _evaluate_single_document(
+            engine,
+            rec,
+            idx=idx,
+            allow_restricted=allow_restricted,
+            registry_sources=registry_sources,
+            eff_label_groups=eff_label_groups,
+            redactor=redactor,
+            acc=acc,
+            max_diagnostic_items=max_diagnostic_items,
+            score_fh=score_fh,
+        ),
+        pack_paths=pack_paths,
+        bootstrap_b=bootstrap_b,
+        seed=seed,
+        scores_out_path=scores_out_path,
+        repo_root=repo_root,
+        angryscan_root=angryscan_root,
+        registry_path=registry_path,
+        plan_detector_count=len(engine.detector_keys),
+        chunk_fallback_events=lambda: engine.chunk_fallback_count,
+    )
+
+
+def _split_eval_text_profile_output(
+    prof_out: EvalTextProfileResult | None,
+    *,
+    use_candidates: bool,
+) -> tuple[list[ScanFinding], list[ScanFinding]]:
+    if prof_out is None:
+        return [], []
+    if use_candidates and prof_out.candidates is not None:
+        findings = [c for c in prof_out.candidates if c.passed_threshold and c.survived_arbitration]
+        non_surviving = [c for c in prof_out.candidates if not (c.passed_threshold and c.survived_arbitration)]
+        return findings, non_surviving
+    return list(prof_out.findings), []
+
+
+def _record_to_eval_text_input(rec: dict[str, Any], idx: int) -> tuple[str, str, str | None, list[tuple[str, str]] | None, int]:
+    doc_id = str(rec.get("doc_id") or rec.get("id") or f"doc_{idx}")
+    medium = str(rec.get("medium") or "text").lower()
+    if medium == "text":
+        text = rec.get("text")
+        if not isinstance(text, str):
+            raise ValueError(f"Record {doc_id!r} with medium='text' missing string text")
+        return doc_id, "text", text, None, len(text.encode("utf-8"))
+    if medium == "record":
+        raw_fields = rec.get("fields")
+        if not isinstance(raw_fields, list):
+            raise ValueError(f"Record {doc_id!r} with medium='record' missing fields list")
+        fields = [(str(f.get("name") or ""), str(f.get("value") or "")) for f in raw_fields]
+        nbytes = sum(len(n.encode("utf-8")) + len(v.encode("utf-8")) for n, v in fields)
+        return doc_id, "record", None, fields, nbytes
+    raise ValueError(f"Unsupported medium {medium!r} in doc {doc_id!r}")
+
+
+def evaluate_boundary1_eval_text(
+    records: Sequence[dict[str, Any]],
+    *,
+    angryscan_bin: Path,
+    packs_dir: Path,
+    pack_paths: Sequence[Path] = (),
+    pubkeys: Sequence[str | Path] = (),
+    plugin_dirs: Sequence[Path] = (),
+    plugin_pubkeys: Sequence[str | Path] = (),
+    plugin_configs: Sequence[str] = (),
+    no_analyzers: bool = False,
+    separate_profile_processes: bool = True,
+    baseline_rss_mib: float | None = None,
+    max_scratch_bytes: int = DEFAULT_SCRATCH_MAX_BYTES,
+    allow_restricted: bool = False,
+    include_raw_values: bool = False,
+    bootstrap_b: int = DEFAULT_BOOTSTRAP_B,
+    seed: int = DEFAULT_SEED,
+    max_diagnostic_items: int = DEFAULT_MAX_DIAGNOSTIC_ITEMS,
+    label_groups: dict[str, frozenset[str]] | None = None,
+    scores_out_path: Path | None = None,
+    repo_root: Path = REPO_ROOT,
+    angryscan_root: Path = DEFAULT_ANGRYSCAN_ROOT,
+    registry_path: Path = DEFAULT_REGISTRY_PATH,
+    _client_factory: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Run dual-profile Boundary 1 evaluation via `angryscan eval-text` subprocess bridge.
+
+    When `separate_profile_processes=True`, `balanced` and `high_recall` run in dedicated
+    `angryscan eval-text` processes for isolated `peak_rss_mib` measurement, and per-document
+    results are merged across both passes before computing `is_b_hr`.
+    """
+    if bootstrap_b < 1000:
+        raise ValueError(f"bootstrap_b must be >= 1000, got {bootstrap_b}")
+    if include_raw_values:
+        raise PrivacyPolicyError("--include-raw-values is strictly forbidden on Tier A/B/C Boundary 1 data")
+    if not records:
+        raise ValueError("No records to evaluate")
+    for pcfg in plugin_configs:
+        parse_plugin_config_entry(str(pcfg))
+
+    eff_label_groups = dict(DEFAULT_LABEL_GROUPS)
+    if label_groups:
+        eff_label_groups.update(label_groups)
+    registry_sources = load_registry_sources_config(registry_path)
+
+    want_scores = scores_out_path is not None
+    client_ctor = _client_factory if _client_factory is not None else EvalTextClient
+
+    prepared_inputs = [_record_to_eval_text_input(rec, idx) for idx, rec in enumerate(records)]
+    total_input_bytes = sum(item[4] for item in prepared_inputs)
+
+    per_doc_findings: list[dict[str, list[ScanFinding]]] = [
+        {"balanced": [], "high_recall": []} for _ in records
+    ]
+    per_doc_non_surviving: list[dict[str, list[ScanFinding]]] = [
+        {"balanced": [], "high_recall": []} for _ in records
+    ]
+    merged_faults: dict[str, dict[str, Any]] = {}
+    chunk_fallback_count = 0
+    resource_limit_doc_indices: set[int] = set()
+    scan_ns_by_profile: dict[str, int] = {"balanced": 0, "high_recall": 0}
+    peak_rss_by_profile: dict[str, float | None] = {"balanced": None, "high_recall": None}
+    total_scan_ns = 0
+
+    if separate_profile_processes:
+        for prof_name in ("balanced", "high_recall"):
+            client = client_ctor(
+                angryscan_bin=angryscan_bin,
+                packs_dir=packs_dir,
+                pubkeys=pubkeys,
+                profile=prof_name,
+                scores=want_scores,
+                no_analyzers=no_analyzers,
+                plugin_dirs=plugin_dirs,
+                plugin_pubkeys=plugin_pubkeys,
+                plugin_configs=plugin_configs,
+                max_scratch_bytes=max_scratch_bytes,
+            )
+            try:
+                for idx, (doc_id, mode, text, fields, _) in enumerate(prepared_inputs):
+                    doc_res = client.eval_doc(doc_id, mode=mode, text=text, fields=fields)
+                    scan_ns_by_profile[prof_name] += doc_res.scan_ns
+                    total_scan_ns += doc_res.scan_ns
+                    if doc_res.chunk_fallback:
+                        chunk_fallback_count += 1
+                    if doc_res.resource_limit:
+                        resource_limit_doc_indices.add(idx)
+                    _merge_plugin_faults(merged_faults, doc_res.plugin_faults)
+                    prof_out = doc_res.balanced if prof_name == "balanced" else doc_res.high_recall
+                    findings, non_surviving = _split_eval_text_profile_output(
+                        prof_out, use_candidates=want_scores
+                    )
+                    per_doc_findings[idx][prof_name] = findings
+                    per_doc_non_surviving[idx][prof_name] = non_surviving
+                summary = client.close()
+                peak_rss_by_profile[prof_name] = summary.peak_rss_mib
+            except Exception:
+                client.terminate()
+                raise
+    else:
+        client = client_ctor(
+            angryscan_bin=angryscan_bin,
+            packs_dir=packs_dir,
+            pubkeys=pubkeys,
+            profile="both",
+            scores=want_scores,
+            no_analyzers=no_analyzers,
+            plugin_dirs=plugin_dirs,
+            plugin_pubkeys=plugin_pubkeys,
+            plugin_configs=plugin_configs,
+            max_scratch_bytes=max_scratch_bytes,
+        )
+        try:
+            for idx, (doc_id, mode, text, fields, _) in enumerate(prepared_inputs):
+                doc_res = client.eval_doc(doc_id, mode=mode, text=text, fields=fields)
+                total_scan_ns += doc_res.scan_ns
+                if doc_res.chunk_fallback:
+                    chunk_fallback_count += 1
+                if doc_res.resource_limit:
+                    resource_limit_doc_indices.add(idx)
+                _merge_plugin_faults(merged_faults, doc_res.plugin_faults)
+                for prof_name, prof_out in (("balanced", doc_res.balanced), ("high_recall", doc_res.high_recall)):
+                    findings, non_surviving = _split_eval_text_profile_output(
+                        prof_out, use_candidates=want_scores
+                    )
+                    per_doc_findings[idx][prof_name] = findings
+                    per_doc_non_surviving[idx][prof_name] = non_surviving
+            summary = client.close()
+            peak_rss_by_profile["balanced"] = summary.peak_rss_mib
+            peak_rss_by_profile["high_recall"] = summary.peak_rss_mib
+        except Exception:
+            client.terminate()
+            raise
+
+    rss_vals = [v for v in peak_rss_by_profile.values() if v is not None]
+    peak_rss_mib = round(max(rss_vals), 4) if rss_vals else None
+    delta_ml_rss_mib = compute_delta_ml_rss_mib(peak_rss_mib, baseline_rss_mib)
+    if separate_profile_processes:
+        tp_bal = compute_throughput_metrics(total_input_bytes, len(records), scan_ns_by_profile["balanced"])
+        tp_hr = compute_throughput_metrics(total_input_bytes, len(records), scan_ns_by_profile["high_recall"])
+        throughput_by_profile: dict[str, Any] = {"balanced": tp_bal, "high_recall": tp_hr}
+        headline_tp = tp_bal
+    else:
+        headline_tp = compute_throughput_metrics(total_input_bytes, len(records), total_scan_ns)
+        throughput_by_profile = {}
+
+    telemetry: dict[str, Any] = {
+        "backend": "eval_text",
+        "separate_profile_processes": bool(separate_profile_processes),
+        "no_analyzers": bool(no_analyzers),
+        "plugins_enabled": bool(plugin_dirs) and not no_analyzers,
+        "plugin_configs": list(plugin_configs),
+        "peak_rss_mib": peak_rss_mib,
+        "peak_rss_mib_by_profile": peak_rss_by_profile,
+        "baseline_rss_mib": baseline_rss_mib,
+        "delta_ml_rss_mib": delta_ml_rss_mib,
+        "total_scan_ns": total_scan_ns,
+        "total_input_bytes": total_input_bytes,
+        "throughput_mib_per_s": headline_tp["throughput_mib_per_s"],
+        "docs_per_s": headline_tp["docs_per_s"],
+        "throughput_by_profile": throughput_by_profile,
+        "plugin_faults": [merged_faults[k] for k in sorted(merged_faults)],
+        "resource_limit_docs": len(resource_limit_doc_indices),
+    }
+
+    return _finalize_boundary1_report(
+        records,
+        evaluate_doc_fn=lambda idx, rec, redactor, acc, score_fh: _evaluate_precomputed_document(
+            rec,
+            idx=idx,
+            profile_findings=per_doc_findings[idx],
+            profile_non_surviving=per_doc_non_surviving[idx],
+            allow_restricted=allow_restricted,
+            registry_sources=registry_sources,
+            eff_label_groups=eff_label_groups,
+            redactor=redactor,
+            acc=acc,
+            max_diagnostic_items=max_diagnostic_items,
+            score_fh=score_fh,
+        ),
+        pack_paths=pack_paths,
+        bootstrap_b=bootstrap_b,
+        seed=seed,
+        scores_out_path=scores_out_path,
+        repo_root=repo_root,
+        angryscan_root=angryscan_root,
+        registry_path=registry_path,
+        plan_detector_count=None,
+        chunk_fallback_events=chunk_fallback_count,
+        telemetry=telemetry,
+    )
 
 
 def format_text_report(report: dict[str, Any]) -> str:
@@ -2555,6 +3358,15 @@ def format_text_report(report: dict[str, Any]) -> str:
         f"B_hr={diag['b_hr_summary']['total_count']}, "
         f"chunk_fallbacks={diag['chunk_fallback_events']}{sub_suffix}"
     )
+    tel = report.get("telemetry")
+    if isinstance(tel, dict):
+        lines.append(
+            f"Telemetry ({tel.get('backend')}): peak_rss_mib={tel.get('peak_rss_mib')}, "
+            f"delta_ml_rss_mib={tel.get('delta_ml_rss_mib')}, "
+            f"throughput_mib_per_s={tel.get('throughput_mib_per_s')}, "
+            f"docs_per_s={tel.get('docs_per_s')}, "
+            f"plugin_faults={len(tel.get('plugin_faults') or [])}"
+        )
     return "\n".join(lines)
 
 
@@ -2592,7 +3404,58 @@ def build_parser() -> argparse.ArgumentParser:
         "--lib",
         type=Path,
         default=_resolve_default_lib(),
-        help="Path to libangryscan.so shared library.",
+        help="Path to libangryscan.so shared library (default pure-Rust ctypes mode).",
+    )
+    parser.add_argument(
+        "--eval-text-bin",
+        "--angryscan-bin",
+        dest="eval_text_bin",
+        type=Path,
+        default=None,
+        help="Path to angryscan CLI binary for `eval-text` mode (auto-detected when --plugin-dir or --no-analyzers is used).",
+    )
+    parser.add_argument(
+        "--plugin-dir",
+        type=Path,
+        action="append",
+        default=[],
+        help="Unpacked analyzer plugin module directory (or parent dir) for `angryscan eval-text` (repeatable).",
+    )
+    parser.add_argument(
+        "--plugin-pubkey",
+        type=str,
+        action="append",
+        default=[],
+        help="Ed25519 verifying key (64-hex, .pub file, or directory) for analyzer plugins (repeatable).",
+    )
+    parser.add_argument(
+        "--plugin-config",
+        type=str,
+        action="append",
+        default=[],
+        help="Per-plugin JSON config override `<plugin_id>=<json>` passed to `angryscan eval-text` (repeatable).",
+    )
+    parser.add_argument(
+        "--no-analyzers",
+        action="store_true",
+        help="Run via `angryscan eval-text --no-analyzers` without loading plugins (parity gate & baseline RSS).",
+    )
+    proc_mode_group = parser.add_mutually_exclusive_group()
+    proc_mode_group.add_argument(
+        "--separate-profile-processes",
+        action="store_true",
+        help="Run Balanced and HighRecall in separate `angryscan eval-text` processes (enabled automatically in eval-text mode).",
+    )
+    proc_mode_group.add_argument(
+        "--single-profile-process",
+        action="store_true",
+        help="Use a single `angryscan eval-text --profile both` process instead of separate per-profile processes.",
+    )
+    parser.add_argument(
+        "--baseline-rss-mib",
+        type=float,
+        default=None,
+        help="Optional `--no-analyzers` baseline peak RSS (MiB) for computing `delta_ml_rss_mib`.",
     )
     parser.add_argument(
         "--packs",
@@ -2711,18 +3574,32 @@ def main(argv: list[str] | None = None) -> int:
         pubkey_inputs = args.pubkey if args.pubkey else default_pubkeys
         resolved_packs = resolve_pack_files(pack_inputs)
 
-        with AngryscanCapi(
-            lib_path=args.lib,
-            pack_paths=resolved_packs,
-            pubkey_paths=pubkey_inputs,
-            max_scratch_bytes=args.max_scratch_bytes,
-            fallback_chunk_bytes=args.chunk_bytes,
-            fallback_overlap_bytes=args.overlap_bytes,
-        ) as engine:
-            report = evaluate_boundary1(
-                engine,
+        use_eval_text = bool(
+            args.plugin_dir
+            or args.no_analyzers
+            or args.plugin_config
+            or args.eval_text_bin is not None
+            or args.separate_profile_processes
+            or args.single_profile_process
+        )
+
+        if use_eval_text:
+            packs_dir = _resolve_eval_text_packs_dir(pack_inputs)
+            angryscan_bin = args.eval_text_bin if args.eval_text_bin is not None else _resolve_default_bin()
+            sep_procs = not args.single_profile_process
+            report = evaluate_boundary1_eval_text(
                 records,
+                angryscan_bin=angryscan_bin,
+                packs_dir=packs_dir,
                 pack_paths=resolved_packs,
+                pubkeys=pubkey_inputs,
+                plugin_dirs=args.plugin_dir,
+                plugin_pubkeys=args.plugin_pubkey,
+                plugin_configs=args.plugin_config,
+                no_analyzers=args.no_analyzers,
+                separate_profile_processes=sep_procs,
+                baseline_rss_mib=args.baseline_rss_mib,
+                max_scratch_bytes=args.max_scratch_bytes,
                 allow_restricted=args.allow_restricted,
                 include_raw_values=args.include_raw_values,
                 bootstrap_b=args.bootstrap_b,
@@ -2730,10 +3607,30 @@ def main(argv: list[str] | None = None) -> int:
                 max_diagnostic_items=args.max_diagnostic_items,
                 scores_out_path=args.scores,
             )
+        else:
+            with AngryscanCapi(
+                lib_path=args.lib,
+                pack_paths=resolved_packs,
+                pubkey_paths=pubkey_inputs,
+                max_scratch_bytes=args.max_scratch_bytes,
+                fallback_chunk_bytes=args.chunk_bytes,
+                fallback_overlap_bytes=args.overlap_bytes,
+            ) as engine:
+                report = evaluate_boundary1(
+                    engine,
+                    records,
+                    pack_paths=resolved_packs,
+                    allow_restricted=args.allow_restricted,
+                    include_raw_values=args.include_raw_values,
+                    bootstrap_b=args.bootstrap_b,
+                    seed=args.seed,
+                    max_diagnostic_items=args.max_diagnostic_items,
+                    scores_out_path=args.scores,
+                )
     except PrivacyPolicyError as exc:
         print(f"privacy error: {exc}", file=sys.stderr)
         return 2
-    except (FileNotFoundError, ValueError, OSError, AngryscanCapiError, json.JSONDecodeError) as exc:
+    except (FileNotFoundError, ValueError, OSError, AngryscanCapiError, EvalTextError, json.JSONDecodeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
