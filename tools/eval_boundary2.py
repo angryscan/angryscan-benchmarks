@@ -123,6 +123,7 @@ FORBIDDEN_SYNTHETIC_PATH_PARTS: frozenset[str] = frozenset({"tier_a", "tier_b", 
 _FORBIDDEN_SYNTHETIC_RE = re.compile(r"(?:^|[._-])(tier_a|tier_b|tier_c|local_corpus|byod)(?:$|[._-])")
 
 _LOCATOR_BYTE_RANGE_RE = re.compile(r"^bytes \d+\.\.\d+$")
+_LOCATOR_UTF8_SPAN_RE = re.compile(r"^utf8 \d+\.\.\d+$")
 _LOCATOR_ARCHIVE_ENTRY_RE = re.compile(r"^entry:.+$")
 _LOCATOR_PAGE_RE = re.compile(r"^page:\d+$")
 _LOCATOR_SPREADSHEET_CELL_RE = re.compile(r"^.+!R\d+C\d+$")
@@ -364,6 +365,8 @@ def classify_locator_segment(segment: str) -> str:
         return "empty"
     if _LOCATOR_BYTE_RANGE_RE.match(seg):
         return "file_byte_range"
+    if _LOCATOR_UTF8_SPAN_RE.match(seg):
+        return "utf8_span"
     if _LOCATOR_ARCHIVE_ENTRY_RE.match(seg):
         return "archive_entry"
     if _LOCATOR_PAGE_RE.match(seg):
@@ -832,6 +835,73 @@ def _resolve_plugin_bundles(plugin_dir: Path | None) -> list[Path]:
     raise FileNotFoundError(f"Plugin path not found: {plugin_dir}")
 
 
+def parse_plugin_configs(raw_configs: Sequence[str] | None) -> dict[str, dict[str, Any]]:
+    """Parse repeatable `--plugin-config <plugin_id>=<json>` arguments into `{plugin_id: dict}`."""
+    parsed: dict[str, dict[str, Any]] = {}
+    for raw in raw_configs or ():
+        if "=" not in raw:
+            raise ValueError(f"Invalid --plugin-config {raw!r}: expected <plugin_id>=<json>")
+        plugin_id, json_str = raw.split("=", 1)
+        plugin_id = plugin_id.strip()
+        if not plugin_id:
+            raise ValueError(f"Invalid --plugin-config {raw!r}: empty plugin_id")
+        try:
+            val = json.loads(json_str)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Invalid JSON in --plugin-config for {plugin_id!r}: {exc}") from exc
+        if not isinstance(val, dict):
+            raise ValueError(f"Invalid --plugin-config for {plugin_id!r}: JSON root must be an object")
+        existing = parsed.get(plugin_id)
+        if existing is None:
+            parsed[plugin_id] = dict(val)
+        else:
+            existing.update(val)
+    return parsed
+
+
+def _flatten_plugin_config_sets(cfg: dict[str, Any], prefix: str = "") -> list[str]:
+    pairs: list[str] = []
+    for key in sorted(cfg):
+        val = cfg[key]
+        full_key = f"{prefix}.{key}" if prefix else str(key)
+        if isinstance(val, dict):
+            pairs.extend(_flatten_plugin_config_sets(val, prefix=full_key))
+        elif isinstance(val, bool):
+            pairs.append(f"{full_key}={'true' if val else 'false'}")
+        elif isinstance(val, (int, float)):
+            pairs.append(f"{full_key}={val}")
+        elif isinstance(val, str):
+            pairs.append(f"{full_key}={val}")
+        else:
+            pairs.append(f"{full_key}={json.dumps(val, ensure_ascii=False)}")
+    return pairs
+
+
+def _apply_plugin_configs_in_workspace(
+    *,
+    angryscan_bin: Path,
+    ws_dir: Path,
+    plugin_configs: dict[str, dict[str, Any]],
+    cli_runner: CliRunner,
+) -> None:
+    """Apply parsed plugin configs into `<ws_dir>/plugins/config/<id>.toml` via `angryscan plugin config`."""
+    for plugin_id in sorted(plugin_configs):
+        set_pairs = _flatten_plugin_config_sets(plugin_configs[plugin_id])
+        if not set_pairs:
+            continue
+        cmd = [
+            str(angryscan_bin),
+            "--workspace",
+            str(ws_dir),
+            "plugin",
+            "config",
+            plugin_id,
+        ]
+        for pair in set_pairs:
+            cmd.extend(["--set", pair])
+        _run_cli_checked(cli_runner, cmd, context=f"angryscan plugin config ({plugin_id})")
+
+
 def _install_plugins_in_workspace(
     *,
     angryscan_bin: Path,
@@ -839,6 +909,7 @@ def _install_plugins_in_workspace(
     bundles: Sequence[Path],
     plugin_pubkey: str | Path | None,
     cli_runner: CliRunner,
+    plugin_configs: dict[str, dict[str, Any]] | None = None,
 ) -> list[str]:
     """Install and enable `.adsbundle` packages into a temporary workspace via `angryscan plugin install`."""
     installed_names: list[str] = []
@@ -857,6 +928,13 @@ def _install_plugins_in_workspace(
         cmd.append("--enable")
         _run_cli_checked(cli_runner, cmd, context=f"angryscan plugin install ({bundle.name})")
         installed_names.append(bundle.name)
+    if plugin_configs:
+        _apply_plugin_configs_in_workspace(
+            angryscan_bin=angryscan_bin,
+            ws_dir=ws_dir,
+            plugin_configs=plugin_configs,
+            cli_runner=cli_runner,
+        )
     return installed_names
 
 
@@ -964,6 +1042,7 @@ def _run_reveal_sanity_check(
     findings_by_rel: dict[str, list[dict[str, Any]]] | None = None,
     plugin_bundles: Sequence[Path] = (),
     plugin_pubkey: str | Path | None = None,
+    plugin_configs: dict[str, dict[str, Any]] | None = None,
     profile_toml: Path,
     pack_flags: Sequence[str],
     pubkey_flags: Sequence[str],
@@ -1003,6 +1082,7 @@ def _run_reveal_sanity_check(
                 bundles=plugin_bundles,
                 plugin_pubkey=plugin_pubkey,
                 cli_runner=cli_runner,
+                plugin_configs=plugin_configs,
             )
         _touch_private_file(reveal_stream_jsonl)
         subset_paths = [str(documents_dir / e["rel_path"]) for e in subset]
@@ -1894,6 +1974,7 @@ def _evaluate_synthetic_boundary2(
     include_value_hmac: bool = False,
     plugin_dir: Path | None = None,
     plugin_pubkey: str | Path | None = None,
+    plugin_configs: Sequence[str] = (),
 ) -> dict[str, Any]:
     _check_synthetic_path_guard(manifest_path, label="--manifest")
     _check_synthetic_path_guard(documents_dir, label="--documents-dir")
@@ -1906,6 +1987,9 @@ def _evaluate_synthetic_boundary2(
     if not is_mocked_cli and not angryscan_bin.is_file():
         raise FileNotFoundError(f"angryscan binary not found: {angryscan_bin}")
 
+    parsed_plugin_configs = parse_plugin_configs(plugin_configs)
+    if parsed_plugin_configs and plugin_dir is None:
+        raise ValueError("--plugin-config requires --plugin-dir")
     plugin_bundles = _resolve_plugin_bundles(plugin_dir)
     resolved_pack_files, resolved_pubkey_files, pack_flags, pubkey_flags = _resolve_pack_and_pubkey_flags(
         packs=packs,
@@ -1964,6 +2048,7 @@ def _evaluate_synthetic_boundary2(
                 bundles=plugin_bundles,
                 plugin_pubkey=plugin_pubkey,
                 cli_runner=cli_runner,
+                plugin_configs=parsed_plugin_configs,
             )
         profiles_dir = tmp_dir / "profiles"
         profiles_dir.mkdir(parents=True, exist_ok=True)
@@ -2147,6 +2232,7 @@ def _evaluate_synthetic_boundary2(
                         findings_by_rel=findings_by_rel,
                         plugin_bundles=plugin_bundles,
                         plugin_pubkey=plugin_pubkey,
+                        plugin_configs=parsed_plugin_configs,
                         profile_toml=profile_toml,
                         pack_flags=pack_flags,
                         pubkey_flags=pubkey_flags,
@@ -2208,12 +2294,14 @@ def _evaluate_synthetic_boundary2(
     if object_telemetry:
         syn_diagnostics["object_telemetry"] = telemetry_profiles
 
-    plugin_meta = {
+    plugin_meta: dict[str, Any] = {
         "enabled": bool(installed_bundle_names),
         "bundle_count": len(installed_bundle_names),
         "bundles_installed": list(installed_bundle_names),
         "pubkey_provided": bool(plugin_pubkey is not None and str(plugin_pubkey).strip()),
     }
+    if parsed_plugin_configs:
+        plugin_meta["configs_applied"] = parsed_plugin_configs
 
     return {
         "boundary": "boundary_2",
@@ -2248,6 +2336,7 @@ def _evaluate_protected_external_boundary2(
     include_value_hmac: bool = False,
     plugin_dir: Path | None = None,
     plugin_pubkey: str | Path | None = None,
+    plugin_configs: Sequence[str] = (),
 ) -> dict[str, Any]:
     if not external_dir.exists():
         raise FileNotFoundError(f"External corpus path not found: {external_dir}")
@@ -2256,6 +2345,9 @@ def _evaluate_protected_external_boundary2(
     if not is_mocked_cli and not angryscan_bin.is_file():
         raise FileNotFoundError(f"angryscan binary not found: {angryscan_bin}")
 
+    parsed_plugin_configs = parse_plugin_configs(plugin_configs)
+    if parsed_plugin_configs and plugin_dir is None:
+        raise ValueError("--plugin-config requires --plugin-dir")
     plugin_bundles = _resolve_plugin_bundles(plugin_dir)
     resolved_pack_files, _, pack_flags, pubkey_flags = _resolve_pack_and_pubkey_flags(
         packs=packs,
@@ -2292,6 +2384,7 @@ def _evaluate_protected_external_boundary2(
                 bundles=plugin_bundles,
                 plugin_pubkey=plugin_pubkey,
                 cli_runner=cli_runner,
+                plugin_configs=parsed_plugin_configs,
             )
         profiles_dir = tmp_dir / "profiles"
         profiles_dir.mkdir(parents=True, exist_ok=True)
@@ -2486,12 +2579,14 @@ def _evaluate_protected_external_boundary2(
     if object_telemetry:
         prot_diagnostics["object_telemetry"] = telemetry_profiles
 
-    plugin_meta = {
+    plugin_meta: dict[str, Any] = {
         "enabled": bool(installed_bundle_names),
         "bundle_count": len(installed_bundle_names),
         "bundles_installed": list(installed_bundle_names),
         "pubkey_provided": bool(plugin_pubkey is not None and str(plugin_pubkey).strip()),
     }
+    if parsed_plugin_configs:
+        plugin_meta["configs_applied"] = parsed_plugin_configs
 
     return {
         "boundary": "boundary_2",
@@ -2541,6 +2636,7 @@ def evaluate_boundary2(
     include_value_hmac: bool = False,
     plugin_dir: Path | None = None,
     plugin_pubkey: str | Path | None = None,
+    plugin_configs: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Run Boundary 2 evaluation in `synthetic` or protected `tier_a`/`tier_c` mode."""
     if bootstrap_b < 1000:
@@ -2575,6 +2671,7 @@ def evaluate_boundary2(
             include_value_hmac=include_value_hmac,
             plugin_dir=plugin_dir,
             plugin_pubkey=plugin_pubkey,
+            plugin_configs=plugin_configs,
         )
 
     if external_dir is not None:
@@ -2605,6 +2702,7 @@ def evaluate_boundary2(
         include_value_hmac=include_value_hmac,
         plugin_dir=plugin_dir,
         plugin_pubkey=plugin_pubkey,
+        plugin_configs=plugin_configs,
     )
 
 
@@ -2782,6 +2880,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional Ed25519 hex public key or .pub file passed to `angryscan plugin install --pubkey --trust`.",
     )
     parser.add_argument(
+        "--plugin-config",
+        type=str,
+        action="append",
+        default=[],
+        metavar="PLUGIN_ID=JSON",
+        help="Repeatable per-plugin JSON configuration override applied via `angryscan plugin config <ID> --set ...`.",
+    )
+    parser.add_argument(
         "--bootstrap-b",
         type=int,
         default=DEFAULT_BOOTSTRAP_B,
@@ -2840,6 +2946,7 @@ def main(argv: list[str] | None = None) -> int:
             include_value_hmac=args.include_value_hmac,
             plugin_dir=args.plugin_dir,
             plugin_pubkey=args.plugin_pubkey,
+            plugin_configs=args.plugin_config,
         )
     except PrivacyPolicyError as exc:
         print(f"privacy error: {exc}", file=sys.stderr)

@@ -1730,6 +1730,41 @@ class ReviewRegressionTests(unittest.TestCase):
             self.assertIsNone(nan_row["raw_logit"])
             self.assertIsNone(inf_row["raw_logit"])
 
+    def test_f8_evaluate_boundary1_reads_chunk_fallback_count_after_scan_loop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pack = root / "p.adspack"
+            pack.write_bytes(b"pack")
+            text = "A" * 200
+            fake_lib = FakeCapiLib(
+                text_limit_bytes=128,
+                scan_text_fn=lambda data, prof: [],
+            )
+            records = [
+                {
+                    "doc_id": "big_doc",
+                    "source_id": "nerel",
+                    "source_group_id": "g1",
+                    "provenance_tier": "tier_a",
+                    "eval_only": False,
+                    "split": "dev",
+                    "medium": "text",
+                    "text": text,
+                    "schema_scope": ["PERSON"],
+                    "schema_scope_mode": "whitelist",
+                    "spans": [],
+                }
+            ]
+            with eval_boundary1.AngryscanCapi(
+                pack_paths=[pack],
+                fallback_chunk_bytes=96,
+                fallback_overlap_bytes=16,
+                _lib_override=fake_lib,
+            ) as engine:
+                report = eval_boundary1.evaluate_boundary1(engine, records, pack_paths=[pack])
+                self.assertEqual(engine.chunk_fallback_count, 2)
+                self.assertEqual(report["diagnostics"]["chunk_fallback_events"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
