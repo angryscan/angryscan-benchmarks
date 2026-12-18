@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -404,6 +405,150 @@ class EvalTextProtocolAndRssTests(unittest.TestCase):
             self.assertEqual(len(hr_rows), 1)
             self.assertTrue(hr_rows[0]["is_b_hr"])
 
+    def test_eval_text_client_close_cleans_up_on_invalid_summary_and_nonzero_exit(self) -> None:
+        class _TrackingStream:
+            def __init__(self, lines: list[str]) -> None:
+                self._lines = list(lines)
+                self.closed = False
+
+            def __iter__(self) -> _TrackingStream:
+                return self
+
+            def __next__(self) -> str:
+                if not self._lines:
+                    raise StopIteration
+                return self._lines.pop(0)
+
+            def read(self) -> str:
+                return "".join(self._lines)
+
+            def close(self) -> None:
+                self.closed = True
+
+        class _InvalidSummaryProc:
+            def __init__(self, stdout_lines: list[str], *, returncode: int = 0, stderr_text: str = "") -> None:
+                self.stdin = _TrackingStream([])
+                self.stdout = _TrackingStream(stdout_lines)
+                self.stderr = _TrackingStream([stderr_text])
+                self._returncode = returncode
+                self.wait_called = False
+
+            def wait(self, timeout: float | None = None) -> int:
+                self.wait_called = True
+                return self._returncode
+
+            def terminate(self) -> None:
+                pass
+
+            def kill(self) -> None:
+                pass
+
+        # Case 1: rc == 0 with invalid summary JSON must still close descriptors and call wait()
+        proc_bad_json = _InvalidSummaryProc(["not-json-at-all\n"], returncode=0)
+        client_bad_json = eval_boundary1.EvalTextClient(
+            angryscan_bin=Path("/fake/angryscan"),
+            packs_dir=Path("/fake/packs"),
+            _proc_override=proc_bad_json,
+        )
+        with self.assertRaises(eval_boundary1.EvalTextError):
+            client_bad_json.close()
+        self.assertTrue(proc_bad_json.wait_called)
+        self.assertTrue(proc_bad_json.stdin.closed)
+        self.assertTrue(proc_bad_json.stdout.closed)
+        self.assertTrue(proc_bad_json.stderr.closed)
+
+        # Case 2: rc != 0 with invalid stdout line preserves exit code and stderr
+        proc_crash = _InvalidSummaryProc(["partial garbage\n"], returncode=2, stderr_text="boom on stderr")
+        client_crash = eval_boundary1.EvalTextClient(
+            angryscan_bin=Path("/fake/angryscan"),
+            packs_dir=Path("/fake/packs"),
+            _proc_override=proc_crash,
+        )
+        with self.assertRaises(eval_boundary1.EvalTextError) as ctx:
+            client_crash.close()
+        self.assertIn("exit=2", str(ctx.exception))
+        self.assertIn("boom on stderr", str(ctx.exception))
+        self.assertTrue(proc_crash.wait_called)
+        self.assertTrue(proc_crash.stdout.closed)
+        self.assertTrue(proc_crash.stderr.closed)
+
+    def test_eval_boundary1_validates_plugin_config_before_spawn_and_dedups_resource_limit_docs(self) -> None:
+        records = [
+            {
+                "doc_id": "d1",
+                "source_id": "nerel",
+                "source_group_id": "g1",
+                "provenance_tier": "tier_a",
+                "eval_only": False,
+                "split": "dev",
+                "medium": "text",
+                "text": "Иван Петров",
+                "schema_scope": ["PERSON"],
+                "schema_scope_mode": "whitelist",
+                "spans": [],
+            }
+        ]
+        factory_called = False
+
+        def _never_called_factory(**kwargs: Any) -> Any:
+            nonlocal factory_called
+            factory_called = True
+            raise AssertionError("subprocess must not be spawned on invalid --plugin-config")
+
+        with self.assertRaises(ValueError):
+            eval_boundary1.evaluate_boundary1_eval_text(
+                records,
+                angryscan_bin=Path("/fake/angryscan"),
+                packs_dir=Path("/fake/packs"),
+                plugin_configs=["missing_equals_sign"],
+                _client_factory=_never_called_factory,
+            )
+        self.assertFalse(factory_called)
+
+        with self.assertRaises(ValueError):
+            eval_boundary1.EvalTextClient(
+                angryscan_bin=Path("/fake/angryscan"),
+                packs_dir=Path("/fake/packs"),
+                plugin_configs=["ads-analyzer-onnx-ner=[1,2,3]"],
+            )
+
+        # F6: resource_limit=True in both balanced and high_recall counts doc once
+        def _rl_client_factory(**kwargs: Any) -> eval_boundary1.EvalTextClient:
+            prof = kwargs["profile"]
+
+            def _handler(payload: dict[str, Any]) -> dict[str, Any]:
+                empty = {"findings": [], "candidates": None}
+                return {
+                    "doc_id": payload["doc_id"],
+                    "scan_ns": 1_000_000,
+                    "chunk_fallback": False,
+                    "resource_limit": True,
+                    "balanced": empty if prof == "balanced" else None,
+                    "high_recall": empty if prof == "high_recall" else None,
+                    "plugin_faults": [],
+                }
+
+            return eval_boundary1.EvalTextClient(
+                angryscan_bin=kwargs["angryscan_bin"],
+                packs_dir=kwargs["packs_dir"],
+                profile=prof,
+                _proc_override=_FakeEvalTextProcess(_handler),
+            )
+
+        report = eval_boundary1.evaluate_boundary1_eval_text(
+            records,
+            angryscan_bin=Path("/fake/angryscan"),
+            packs_dir=Path("/fake/packs"),
+            separate_profile_processes=True,
+            _client_factory=_rl_client_factory,
+        )
+        self.assertEqual(report["telemetry"]["resource_limit_docs"], 1)
+
+        # F9: _parse_enum_int rejects bool
+        self.assertEqual(eval_boundary1._parse_enum_int(True, {"high": 3}, default=0), 0)
+        self.assertEqual(eval_boundary1._parse_enum_int(False, {"high": 3}, default=2), 2)
+        self.assertEqual(eval_boundary1._parse_enum_int(3, {"high": 3}, default=0), 3)
+
 
 class Boundary2Utf8SpanAndPluginConfigTests(unittest.TestCase):
     def test_classify_locator_segment_utf8_span_and_nested_chains(self) -> None:
@@ -525,6 +670,51 @@ class Boundary2Utf8SpanAndPluginConfigTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             eval_boundary2.parse_plugin_configs(["ads-analyzer-onnx-ner=[1,2,3]"])
 
+    def test_eval_boundary2_accepts_repeatable_plugin_dir_and_pubkey_from_build_plugin_cli_args(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            b1_dir = root / "b1"
+            b2_dir = root / "b2"
+            b1_dir.mkdir()
+            b2_dir.mkdir()
+            f1 = b1_dir / "a.adsbundle"
+            f2 = b2_dir / "b.adsbundle"
+            f1.write_bytes(b"a")
+            f2.write_bytes(b"b")
+
+            cli_args = build_baseline_report.build_plugin_cli_args(
+                plugin_dirs=[b1_dir, b2_dir],
+                plugin_pubkeys=["a" * 64, "b" * 64],
+                plugin_configs=['ads-analyzer-onnx-ner={"org_mode":"boost"}'],
+            )
+            parsed = eval_boundary2.build_parser().parse_args(cli_args)
+            self.assertEqual(parsed.plugin_dir, [b1_dir, b2_dir])
+            self.assertEqual(parsed.plugin_pubkey, ["a" * 64, "b" * 64])
+            self.assertEqual(parsed.plugin_config, ['ads-analyzer-onnx-ner={"org_mode":"boost"}'])
+
+            bundles = eval_boundary2._resolve_plugin_bundles(parsed.plugin_dir)
+            self.assertEqual(bundles, [f1, f2])
+
+            seen_cmds: list[list[str]] = []
+
+            def _mock_cli(cmd: list[str]) -> eval_boundary2.CliResult:
+                seen_cmds.append(list(cmd))
+                return eval_boundary2.CliResult(returncode=0, stdout="ok")
+
+            eval_boundary2._install_plugins_in_workspace(
+                angryscan_bin=Path("/fake/angryscan"),
+                ws_dir=root / "ws",
+                bundles=bundles,
+                plugin_pubkey=parsed.plugin_pubkey,
+                cli_runner=_mock_cli,
+            )
+            self.assertEqual(len(seen_cmds), 2)
+            for c in seen_cmds:
+                self.assertEqual(c.count("--pubkey"), 2)
+                self.assertIn("a" * 64, c)
+                self.assertIn("b" * 64, c)
+                self.assertIn("--trust", c)
+
 
 class CalibrateNerLlrFirewallAndMathTests(unittest.TestCase):
     def test_refuses_holdout_path_symlink_and_split_content(self) -> None:
@@ -588,6 +778,143 @@ class CalibrateNerLlrFirewallAndMathTests(unittest.TestCase):
                 calibrate_ner_llr.load_dev_records([eval_only_dev], allow_mixed_eval_file=False)
             with self.assertRaises(ValueError):
                 calibrate_ner_llr.load_negative_noise_records([eval_only_dev])
+
+            # 6) tier_b / tier_c in load_negative_noise_records is strictly rejected (B1 F1)
+            tier_b_noise = root / "noise_tier_b.jsonl"
+            tier_b_noise.write_text(
+                json.dumps({"doc_id": "n1", "provenance_tier": "tier_b", "text": "x", "spans": []}) + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                calibrate_ner_llr.load_negative_noise_records([tier_b_noise])
+
+    def test_firewall_rejects_registry_eval_only_factrueval_before_eval_text(self) -> None:
+        # source_id="factrueval_2016" has eval_only=true in datasets/registry.toml even without eval_only in JSONL
+        factrueval_rec = {
+            "doc_id": "fr_1",
+            "source_id": "factrueval_2016",
+            "provenance_tier": "tier_a",
+            "split": "dev",
+            "medium": "text",
+            "text": "Иван Петров",
+            "spans": [],
+        }
+        factory_called = False
+
+        def _never_called(**kwargs: Any) -> Any:
+            nonlocal factory_called
+            factory_called = True
+            raise AssertionError("eval-text must not be launched for registry eval_only source")
+
+        with self.assertRaises(ValueError) as ctx:
+            calibrate_ner_llr.run_ner_calibration(
+                dev_records=[factrueval_rec],
+                noise_records=[],
+                angryscan_bin=Path("/fake/angryscan"),
+                packs_dir=Path("/fake/packs"),
+                pubkeys=[],
+                plugin_dirs=[Path("/fake/plugin")],
+                plugin_pubkeys=["/fake/plugin.pub"],
+                client_factory=_never_called,
+            )
+        self.assertIn("eval_only", str(ctx.exception))
+        self.assertFalse(factory_called)
+
+        registry_sources = calibrate_ner_llr.load_registry_sources_config(calibrate_ner_llr.DEFAULT_REGISTRY_PATH)
+        with self.assertRaises(ValueError):
+            calibrate_ner_llr._extract_samples_from_pass(
+                [factrueval_rec],
+                [[]],
+                is_noise_corpus=False,
+                registry_sources=registry_sources,
+            )
+
+    def test_gold_counts_by_det_splits_person_by_script(self) -> None:
+        # Cyrillic PERSON must only count toward ru.full_name, Latin PERSON only toward us.full_name (B1 F4)
+        records = [
+            {
+                "doc_id": "ru_1",
+                "source_id": "nerel",
+                "provenance_tier": "tier_a",
+                "eval_only": False,
+                "split": "dev",
+                "medium": "text",
+                "text": "Иван Петров",
+                "schema_scope": ["PERSON"],
+                "schema_scope_mode": "whitelist",
+                "spans": [{"start": 0, "end": len("Иван Петров".encode("utf-8")), "label": "PERSON"}],
+            },
+            {
+                "doc_id": "us_1",
+                "source_id": "tab",
+                "provenance_tier": "tier_a",
+                "eval_only": False,
+                "split": "dev",
+                "medium": "text",
+                "text": "John Smith",
+                "schema_scope": ["PERSON"],
+                "schema_scope_mode": "whitelist",
+                "spans": [{"start": 0, "end": len("John Smith".encode("utf-8")), "label": "PERSON"}],
+            },
+        ]
+        registry_sources = calibrate_ner_llr.load_registry_sources_config(calibrate_ner_llr.DEFAULT_REGISTRY_PATH)
+        _, gold_counts = calibrate_ner_llr._extract_samples_from_pass(
+            records,
+            [[], []],
+            is_noise_corpus=False,
+            registry_sources=registry_sources,
+        )
+        self.assertEqual(gold_counts["ru.full_name"], 1)
+        self.assertEqual(gold_counts["us.full_name"], 1)
+
+    def test_main_dev_splits_and_tier_a_eval_defaults_are_isolated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dev_file = root / "only_dev.jsonl"
+            dev_file.write_text(
+                json.dumps({"doc_id": "only_dev_1", "split": "dev", "text": "a", "spans": []}) + "\n",
+                encoding="utf-8",
+            )
+            tier_a_file = root / "only_tier_a.jsonl"
+            tier_a_file.write_text(
+                json.dumps({"doc_id": "only_tier_a_1", "split": "dev", "text": "b", "spans": []}) + "\n",
+                encoding="utf-8",
+            )
+            noise_file = root / "noise.jsonl"
+            noise_file.write_text(
+                json.dumps({"doc_id": "n1", "text": "clean", "spans": []}) + "\n",
+                encoding="utf-8",
+            )
+
+            captured_dev_ids: list[list[str]] = []
+
+            def _fake_run(**kwargs: Any) -> dict[str, Any]:
+                captured_dev_ids.append([str(r["doc_id"]) for r in kwargs["dev_records"]])
+                return {"negative_noise_gate_passed": True, "negative_noise_fp": 0}
+
+            with mock.patch.object(calibrate_ner_llr, "run_ner_calibration", side_effect=_fake_run):
+                with mock.patch("sys.stdout", new_callable=io.StringIO):
+                    rc1 = calibrate_ner_llr.main(
+                        [
+                            "--dev-splits", str(dev_file),
+                            "--negative-noise", str(noise_file),
+                            "--plugin-dir", str(root),
+                            "--plugin-pubkey", "a" * 64,
+                        ]
+                    )
+                    rc2 = calibrate_ner_llr.main(
+                        [
+                            "--tier-a-eval", str(tier_a_file),
+                            "--negative-noise", str(noise_file),
+                            "--plugin-dir", str(root),
+                            "--plugin-pubkey", "a" * 64,
+                        ]
+                    )
+
+            self.assertEqual(rc1, 0)
+            self.assertEqual(rc2, 0)
+            self.assertEqual(captured_dev_ids[0], ["only_dev_1"])
+            self.assertEqual(captured_dev_ids[1], ["only_tier_a_1"])
 
     def test_calibrate_detector_enforces_zero_noise_fp_and_valid_ranges(self) -> None:
         dev_samples = [
@@ -721,8 +1048,12 @@ class CalibrateNerLlrFirewallAndMathTests(unittest.TestCase):
             {"id": "noise_0", "tags": ["negative_noise"], "medium": "text", "text": "clean prose", "expected": []}
         ]
 
+        seen_plugin_configs: list[list[str]] = []
+
         def _client_factory(**kwargs: Any) -> eval_boundary1.EvalTextClient:
             no_analyzers = kwargs["no_analyzers"]
+            if not no_analyzers:
+                seen_plugin_configs.append(list(kwargs["plugin_configs"]))
 
             def _handler(payload: dict[str, Any]) -> dict[str, Any]:
                 doc_id = payload["doc_id"]
@@ -817,6 +1148,14 @@ class CalibrateNerLlrFirewallAndMathTests(unittest.TestCase):
         self.assertEqual(out["detectors"]["us.full_name"]["pi_cal"], shared_pi)
         self.assertTrue(out["negative_noise_gate_passed"])
         self.assertEqual(out["negative_noise_fp"], 0)
+        # B1 F7: Pass 2 (boost) and Pass 3 (standalone) explicitly pin pi_cal_{per,org,loc} = DEFAULT_PLUGIN_PI_CAL
+        self.assertGreaterEqual(len(seen_plugin_configs), 2)
+        for cfg_list in seen_plugin_configs:
+            self.assertEqual(len(cfg_list), 1)
+            _, parsed_cfg = build_baseline_report.parse_plugin_config_entry(cfg_list[0])
+            self.assertEqual(parsed_cfg["pi_cal_per"], calibrate_ner_llr.DEFAULT_PLUGIN_PI_CAL)
+            self.assertEqual(parsed_cfg["pi_cal_org"], calibrate_ner_llr.DEFAULT_PLUGIN_PI_CAL)
+            self.assertEqual(parsed_cfg["pi_cal_loc"], calibrate_ner_llr.DEFAULT_PLUGIN_PI_CAL)
 
 
 class BuildBaselineReportM3bTests(unittest.TestCase):
@@ -1146,6 +1485,17 @@ class BuildBaselineReportM3bTests(unittest.TestCase):
             model_info=None,
         )
         self.assertFalse(summary_ov["gates"]["pure_rust_zero_regression"])
+
+        # B1 F9: bool max_concurrent_inferences must NOT be treated as int
+        tel_bool = build_baseline_report._extract_b1_telemetry(
+            {
+                "telemetry": {
+                    "plugins_enabled": True,
+                    "plugin_configs": ['ads-analyzer-onnx-ner={"org_mode":"boost","max_concurrent_inferences":true}'],
+                }
+            }
+        )
+        self.assertIsNone(tel_bool["max_concurrent_inferences"])
 
 
 if __name__ == "__main__":

@@ -39,6 +39,7 @@ from _metrics import (  # noqa: E402
     span_iou,
     wilson_ci,
 )
+from build_baseline_report import parse_plugin_config_entry  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # C-ABI Constants (crates/ads-capi-detect/src/runtime.rs)
@@ -1132,7 +1133,7 @@ def compute_throughput_metrics(
 
 
 def _parse_enum_int(raw: Any, mapping: dict[str, int], default: int = 0) -> int:
-    if isinstance(raw, int):
+    if isinstance(raw, int) and not isinstance(raw, bool):
         return raw
     if isinstance(raw, str):
         key = raw.strip().lower()
@@ -1327,6 +1328,8 @@ class EvalTextClient:
     ) -> None:
         if profile not in ("balanced", "high_recall", "both"):
             raise ValueError(f"Unsupported eval-text profile {profile!r}")
+        for pcfg in plugin_configs:
+            parse_plugin_config_entry(str(pcfg))
 
         cmd: list[str] = [str(angryscan_bin)]
         if allow_untrusted_packs:
@@ -1479,25 +1482,45 @@ class EvalTextClient:
                 stdin.close()
             except OSError:
                 pass
-        summary: EvalTextSummary | None = None
-        if stdout is not None:
-            for raw_line in stdout:
-                stripped = raw_line.strip()
-                if not stripped:
-                    continue
-                summary = parse_eval_text_summary_line(stripped)
-                break
+        summary_line: str | None = None
+        rc: int | None = None
+        err_msg = ""
+        try:
+            if stdout is not None:
+                for raw_line in stdout:
+                    stripped = raw_line.strip()
+                    if not stripped:
+                        continue
+                    summary_line = stripped
+                    break
+        finally:
+            if stdout is not None:
+                try:
+                    stdout.close()
+                except OSError:
+                    pass
             try:
-                stdout.close()
-            except OSError:
-                pass
-        rc = self._proc.wait()
-        err_msg = self._read_stderr_safe()
-        self._close_stderr_safe()
+                rc = self._proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                try:
+                    self._proc.terminate()
+                except Exception:
+                    pass
+                try:
+                    rc = self._proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        self._proc.kill()
+                    except Exception:
+                        pass
+                    rc = self._proc.wait()
+            err_msg = self._read_stderr_safe()
+            self._close_stderr_safe()
         if rc != 0:
             raise EvalTextError(f"angryscan eval-text failed (exit={rc}): {err_msg}")
-        if summary is None:
+        if summary_line is None:
             raise EvalTextError(f"angryscan eval-text exited without summary line: {err_msg}")
+        summary = parse_eval_text_summary_line(summary_line)
         self._summary = summary
         return summary
 
@@ -3139,6 +3162,8 @@ def evaluate_boundary1_eval_text(
         raise PrivacyPolicyError("--include-raw-values is strictly forbidden on Tier A/B/C Boundary 1 data")
     if not records:
         raise ValueError("No records to evaluate")
+    for pcfg in plugin_configs:
+        parse_plugin_config_entry(str(pcfg))
 
     eff_label_groups = dict(DEFAULT_LABEL_GROUPS)
     if label_groups:
@@ -3159,7 +3184,7 @@ def evaluate_boundary1_eval_text(
     ]
     merged_faults: dict[str, dict[str, Any]] = {}
     chunk_fallback_count = 0
-    resource_limit_docs = 0
+    resource_limit_doc_indices: set[int] = set()
     scan_ns_by_profile: dict[str, int] = {"balanced": 0, "high_recall": 0}
     peak_rss_by_profile: dict[str, float | None] = {"balanced": None, "high_recall": None}
     total_scan_ns = 0
@@ -3186,7 +3211,7 @@ def evaluate_boundary1_eval_text(
                     if doc_res.chunk_fallback:
                         chunk_fallback_count += 1
                     if doc_res.resource_limit:
-                        resource_limit_docs += 1
+                        resource_limit_doc_indices.add(idx)
                     _merge_plugin_faults(merged_faults, doc_res.plugin_faults)
                     prof_out = doc_res.balanced if prof_name == "balanced" else doc_res.high_recall
                     findings, non_surviving = _split_eval_text_profile_output(
@@ -3219,7 +3244,7 @@ def evaluate_boundary1_eval_text(
                 if doc_res.chunk_fallback:
                     chunk_fallback_count += 1
                 if doc_res.resource_limit:
-                    resource_limit_docs += 1
+                    resource_limit_doc_indices.add(idx)
                 _merge_plugin_faults(merged_faults, doc_res.plugin_faults)
                 for prof_name, prof_out in (("balanced", doc_res.balanced), ("high_recall", doc_res.high_recall)):
                     findings, non_surviving = _split_eval_text_profile_output(
@@ -3262,7 +3287,7 @@ def evaluate_boundary1_eval_text(
         "docs_per_s": headline_tp["docs_per_s"],
         "throughput_by_profile": throughput_by_profile,
         "plugin_faults": [merged_faults[k] for k in sorted(merged_faults)],
-        "resource_limit_docs": resource_limit_docs,
+        "resource_limit_docs": len(resource_limit_doc_indices),
     }
 
     return _finalize_boundary1_report(

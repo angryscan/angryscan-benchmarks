@@ -821,18 +821,47 @@ def _run_cli_checked(cli_runner: CliRunner, cmd: list[str], *, context: str) -> 
     return res
 
 
-def _resolve_plugin_bundles(plugin_dir: Path | None) -> list[Path]:
-    """Resolve `--plugin-dir` (directory of `*.adsbundle` or single `.adsbundle` file) to bundle paths."""
+def _resolve_plugin_bundles(plugin_dir: Path | Sequence[Path] | None) -> list[Path]:
+    """Resolve repeatable `--plugin-dir` (directory of `*.adsbundle` or `.adsbundle` file) to bundle paths."""
     if plugin_dir is None:
         return []
-    if plugin_dir.is_file():
-        return [plugin_dir]
-    if plugin_dir.is_dir():
-        bundles = sorted(p for p in plugin_dir.glob("*.adsbundle") if p.is_file())
-        if not bundles:
-            raise FileNotFoundError(f"No *.adsbundle files found in plugin directory: {plugin_dir}")
-        return bundles
-    raise FileNotFoundError(f"Plugin path not found: {plugin_dir}")
+    raw_dirs: Sequence[Path] = (plugin_dir,) if isinstance(plugin_dir, (Path, str)) else plugin_dir
+    resolved_bundles: list[Path] = []
+    seen: set[Path] = set()
+    for item in raw_dirs:
+        p = Path(item)
+        if p.is_file():
+            key = p.resolve()
+            if key not in seen:
+                seen.add(key)
+                resolved_bundles.append(p)
+        elif p.is_dir():
+            bundles = sorted(b for b in p.glob("*.adsbundle") if b.is_file())
+            if not bundles:
+                raise FileNotFoundError(f"No *.adsbundle files found in plugin directory: {p}")
+            for b in bundles:
+                key = b.resolve()
+                if key not in seen:
+                    seen.add(key)
+                    resolved_bundles.append(b)
+        else:
+            raise FileNotFoundError(f"Plugin path not found: {p}")
+    return resolved_bundles
+
+
+def _normalize_plugin_pubkeys(plugin_pubkey: str | Path | Sequence[str | Path] | None) -> list[str]:
+    """Normalize single or repeatable `--plugin-pubkey` values into non-empty strings."""
+    if plugin_pubkey is None:
+        return []
+    items: Sequence[str | Path] = (
+        (plugin_pubkey,) if isinstance(plugin_pubkey, (str, Path)) else plugin_pubkey
+    )
+    out: list[str] = []
+    for pk in items:
+        s = str(pk).strip()
+        if s:
+            out.append(s)
+    return out
 
 
 def parse_plugin_configs(raw_configs: Sequence[str] | None) -> dict[str, dict[str, Any]]:
@@ -907,13 +936,13 @@ def _install_plugins_in_workspace(
     angryscan_bin: Path,
     ws_dir: Path,
     bundles: Sequence[Path],
-    plugin_pubkey: str | Path | None,
+    plugin_pubkey: str | Path | Sequence[str | Path] | None,
     cli_runner: CliRunner,
     plugin_configs: dict[str, dict[str, Any]] | None = None,
 ) -> list[str]:
     """Install and enable `.adsbundle` packages into a temporary workspace via `angryscan plugin install`."""
     installed_names: list[str] = []
-    pubkey_str = str(plugin_pubkey).strip() if plugin_pubkey is not None else ""
+    pubkeys = _normalize_plugin_pubkeys(plugin_pubkey)
     for bundle in bundles:
         cmd = [
             str(angryscan_bin),
@@ -923,8 +952,10 @@ def _install_plugins_in_workspace(
             "install",
             str(bundle),
         ]
-        if pubkey_str:
-            cmd.extend(["--pubkey", pubkey_str, "--trust"])
+        if pubkeys:
+            for pk in pubkeys:
+                cmd.extend(["--pubkey", pk])
+            cmd.append("--trust")
         cmd.append("--enable")
         _run_cli_checked(cli_runner, cmd, context=f"angryscan plugin install ({bundle.name})")
         installed_names.append(bundle.name)
@@ -1041,7 +1072,7 @@ def _run_reveal_sanity_check(
     skipped_rel_paths: set[str],
     findings_by_rel: dict[str, list[dict[str, Any]]] | None = None,
     plugin_bundles: Sequence[Path] = (),
-    plugin_pubkey: str | Path | None = None,
+    plugin_pubkey: str | Path | Sequence[str | Path] | None = None,
     plugin_configs: dict[str, dict[str, Any]] | None = None,
     profile_toml: Path,
     pack_flags: Sequence[str],
@@ -1972,8 +2003,8 @@ def _evaluate_synthetic_boundary2(
     seed: int,
     object_telemetry: bool = False,
     include_value_hmac: bool = False,
-    plugin_dir: Path | None = None,
-    plugin_pubkey: str | Path | None = None,
+    plugin_dir: Path | Sequence[Path] | None = None,
+    plugin_pubkey: str | Path | Sequence[str | Path] | None = None,
     plugin_configs: Sequence[str] = (),
 ) -> dict[str, Any]:
     _check_synthetic_path_guard(manifest_path, label="--manifest")
@@ -1988,9 +2019,9 @@ def _evaluate_synthetic_boundary2(
         raise FileNotFoundError(f"angryscan binary not found: {angryscan_bin}")
 
     parsed_plugin_configs = parse_plugin_configs(plugin_configs)
-    if parsed_plugin_configs and plugin_dir is None:
-        raise ValueError("--plugin-config requires --plugin-dir")
     plugin_bundles = _resolve_plugin_bundles(plugin_dir)
+    if parsed_plugin_configs and not plugin_bundles:
+        raise ValueError("--plugin-config requires --plugin-dir")
     resolved_pack_files, resolved_pubkey_files, pack_flags, pubkey_flags = _resolve_pack_and_pubkey_flags(
         packs=packs,
         pubkeys=pubkeys,
@@ -2298,7 +2329,7 @@ def _evaluate_synthetic_boundary2(
         "enabled": bool(installed_bundle_names),
         "bundle_count": len(installed_bundle_names),
         "bundles_installed": list(installed_bundle_names),
-        "pubkey_provided": bool(plugin_pubkey is not None and str(plugin_pubkey).strip()),
+        "pubkey_provided": bool(_normalize_plugin_pubkeys(plugin_pubkey)),
     }
     if parsed_plugin_configs:
         plugin_meta["configs_applied"] = parsed_plugin_configs
@@ -2334,8 +2365,8 @@ def _evaluate_protected_external_boundary2(
     registry_path: Path,
     object_telemetry: bool = False,
     include_value_hmac: bool = False,
-    plugin_dir: Path | None = None,
-    plugin_pubkey: str | Path | None = None,
+    plugin_dir: Path | Sequence[Path] | None = None,
+    plugin_pubkey: str | Path | Sequence[str | Path] | None = None,
     plugin_configs: Sequence[str] = (),
 ) -> dict[str, Any]:
     if not external_dir.exists():
@@ -2346,9 +2377,9 @@ def _evaluate_protected_external_boundary2(
         raise FileNotFoundError(f"angryscan binary not found: {angryscan_bin}")
 
     parsed_plugin_configs = parse_plugin_configs(plugin_configs)
-    if parsed_plugin_configs and plugin_dir is None:
-        raise ValueError("--plugin-config requires --plugin-dir")
     plugin_bundles = _resolve_plugin_bundles(plugin_dir)
+    if parsed_plugin_configs and not plugin_bundles:
+        raise ValueError("--plugin-config requires --plugin-dir")
     resolved_pack_files, _, pack_flags, pubkey_flags = _resolve_pack_and_pubkey_flags(
         packs=packs,
         pubkeys=pubkeys,
@@ -2583,7 +2614,7 @@ def _evaluate_protected_external_boundary2(
         "enabled": bool(installed_bundle_names),
         "bundle_count": len(installed_bundle_names),
         "bundles_installed": list(installed_bundle_names),
-        "pubkey_provided": bool(plugin_pubkey is not None and str(plugin_pubkey).strip()),
+        "pubkey_provided": bool(_normalize_plugin_pubkeys(plugin_pubkey)),
     }
     if parsed_plugin_configs:
         plugin_meta["configs_applied"] = parsed_plugin_configs
@@ -2634,8 +2665,8 @@ def evaluate_boundary2(
     seed: int = DEFAULT_SEED,
     object_telemetry: bool = False,
     include_value_hmac: bool = False,
-    plugin_dir: Path | None = None,
-    plugin_pubkey: str | Path | None = None,
+    plugin_dir: Path | Sequence[Path] | None = None,
+    plugin_pubkey: str | Path | Sequence[str | Path] | None = None,
     plugin_configs: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Run Boundary 2 evaluation in `synthetic` or protected `tier_a`/`tier_c` mode."""
@@ -2870,14 +2901,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--plugin-dir",
         type=Path,
+        action="append",
         default=None,
-        help="Optional directory of signed *.adsbundle files (or single .adsbundle file) to install in temp workspace.",
+        help="Optional repeatable directory of signed *.adsbundle files (or single .adsbundle file) to install in temp workspace.",
     )
     parser.add_argument(
         "--plugin-pubkey",
         type=str,
+        action="append",
         default=None,
-        help="Optional Ed25519 hex public key or .pub file passed to `angryscan plugin install --pubkey --trust`.",
+        help="Optional repeatable Ed25519 hex public key or .pub file passed to `angryscan plugin install --pubkey --trust`.",
     )
     parser.add_argument(
         "--plugin-config",

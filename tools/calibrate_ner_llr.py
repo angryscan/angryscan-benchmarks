@@ -262,6 +262,9 @@ def load_negative_noise_records(paths: Sequence[Path]) -> list[dict[str, Any]]:
                 obj = json.loads(stripped)
                 if not isinstance(obj, dict):
                     raise ValueError(f"{jpath}:{line_no}: JSONL line must be an object")
+                raw_tier = obj.get("provenance_tier")
+                if isinstance(raw_tier, str) and raw_tier.strip().lower() in ("tier_b", "tier_c"):
+                    raise ValueError(f"{jpath}:{line_no}: refusing provenance_tier={raw_tier!r}")
                 if obj.get("eval_only") is True:
                     raise ValueError(f"{jpath}:{line_no}: refusing eval_only=true record")
                 raw_split = obj.get("split")
@@ -341,6 +344,69 @@ def _run_eval_text_pass(
         raise
 
 
+def _enforce_calibration_record_firewall(
+    rec: dict[str, Any],
+    *,
+    idx: int,
+    is_clean_doc: bool,
+    is_noise_corpus: bool,
+    registry_sources: dict[str, dict[str, Any]],
+) -> tuple[str, list[str], str, list[str]]:
+    """Enforce provenance_tier, eval_only (including registry.toml), and split firewall."""
+    tier, rec_eval_only, split_val, doc_id, source_id, _, schema_scope, schema_scope_mode, oos_cfg = (
+        _resolve_record_scope_and_provenance(
+            rec,
+            idx=idx,
+            is_clean_doc=is_clean_doc,
+            allow_restricted=False,
+            registry_sources=registry_sources,
+        )
+    )
+    if tier in ("tier_b", "tier_c"):
+        raise ValueError(f"refusing NER calibration on provenance_tier={tier!r} (doc_id={doc_id!r})")
+    if rec_eval_only:
+        raise ValueError(
+            f"refusing NER calibration on eval_only=true record (doc_id={doc_id!r}, source_id={source_id!r})"
+        )
+    split_norm = split_val.strip().lower() if isinstance(split_val, str) else ""
+    if is_noise_corpus:
+        if split_norm.startswith("holdout"):
+            raise ValueError(HOLDOUT_REFUSAL_MSG)
+    else:
+        if split_norm.startswith("holdout"):
+            raise ValueError(HOLDOUT_REFUSAL_MSG)
+        if split_norm != "dev":
+            raise ValueError(
+                f"refusing NER calibration on non-dev split={split_val!r} (doc_id={doc_id!r})"
+            )
+    return source_id, schema_scope, schema_scope_mode, oos_cfg
+
+
+def _gold_target_detectors_for_span(
+    gold_span: Any,
+    target_detectors: frozenset[str],
+) -> frozenset[str]:
+    """Resolve which target NER detector(s) a gold span belongs to, splitting PERSON by script."""
+    if gold_span.detector_key:
+        if gold_span.detector_key in target_detectors:
+            return frozenset({gold_span.detector_key})
+        return frozenset()
+    matched = gold_span.compatible_detectors & target_detectors
+    if {"ru.full_name", "us.full_name"}.issubset(matched):
+        span_text = gold_span.raw_bytes.decode("utf-8", errors="ignore")
+        cyr_cnt = sum(1 for ch in span_text if "\u0400" <= ch <= "\u04ff")
+        lat_cnt = sum(
+            1
+            for ch in span_text
+            if ("A" <= ch <= "Z") or ("a" <= ch <= "z") or ("\u00c0" <= ch <= "\u024f")
+        )
+        if cyr_cnt > 0 and cyr_cnt >= lat_cnt:
+            return matched - {"us.full_name"}
+        if lat_cnt > 0:
+            return matched - {"ru.full_name"}
+    return matched
+
+
 def _extract_samples_from_pass(
     records: Sequence[dict[str, Any]],
     per_doc_candidates: Sequence[Sequence[ScanFinding]],
@@ -357,14 +423,12 @@ def _extract_samples_from_pass(
     for idx, rec in enumerate(records):
         medium, _, _, gold_spans = _extract_doc_bytes_and_gold(rec, DEFAULT_LABEL_GROUPS)
         is_clean_doc = len(gold_spans) == 0
-        _, _, _, _, source_id, _, schema_scope, schema_scope_mode, oos_cfg = (
-            _resolve_record_scope_and_provenance(
-                rec,
-                idx=idx,
-                is_clean_doc=is_clean_doc,
-                allow_restricted=False,
-                registry_sources=registry_sources,
-            )
+        source_id, schema_scope, schema_scope_mode, oos_cfg = _enforce_calibration_record_firewall(
+            rec,
+            idx=idx,
+            is_clean_doc=is_clean_doc,
+            is_noise_corpus=is_noise_corpus,
+            registry_sources=registry_sources,
         )
         scope_labels = _scope_detectors_for_source(source_id, DEFAULT_LABEL_GROUPS)
         active_dets = frozenset(g.detector_key for g in gold_spans if g.is_evaluable and g.detector_key)
@@ -373,9 +437,8 @@ def _extract_samples_from_pass(
             for g in gold_spans:
                 if not g.is_evaluable:
                     continue
-                for dk in target_detectors:
-                    if dk in g.compatible_detectors:
-                        gold_counts_by_det[dk] += 1
+                for dk in _gold_target_detectors_for_span(g, target_detectors):
+                    gold_counts_by_det[dk] += 1
 
         base_map: dict[tuple[str, int | None, int, int], float] = {}
         if base_per_doc_candidates is not None:
@@ -767,6 +830,24 @@ def run_ner_calibration(
 
     registry_sources = load_registry_sources_config(registry_path)
 
+    # Enforce provenance/eval_only/split firewall strictly BEFORE spawning eval-text.
+    for idx, rec in enumerate(dev_records):
+        _enforce_calibration_record_firewall(
+            rec,
+            idx=idx,
+            is_clean_doc=False,
+            is_noise_corpus=False,
+            registry_sources=registry_sources,
+        )
+    for idx, rec in enumerate(noise_records):
+        _enforce_calibration_record_firewall(
+            rec,
+            idx=idx,
+            is_clean_doc=True,
+            is_noise_corpus=True,
+            registry_sources=registry_sources,
+        )
+
     # Pass 1: --no-analyzers baseline for exact regex logit_base and baseline RSS
     base_dev_cands, base_rss_dev = _run_eval_text_pass(
         dev_records,
@@ -797,8 +878,14 @@ def run_ner_calibration(
         else ([], 0.0)
     )
 
+    base_pi_cfg = {
+        "pi_cal_per": DEFAULT_PLUGIN_PI_CAL,
+        "pi_cal_org": DEFAULT_PLUGIN_PI_CAL,
+        "pi_cal_loc": DEFAULT_PLUGIN_PI_CAL,
+    }
+
     # Pass 2: org_mode="boost" (default production mode) on dev + negative_noise
-    boost_cfg = [f'{plugin_id}={json.dumps({"org_mode": "boost"})}']
+    boost_cfg = [f'{plugin_id}={json.dumps({"org_mode": "boost", **base_pi_cfg})}']
     boost_dev_cands, boost_rss_dev = _run_eval_text_pass(
         dev_records,
         angryscan_bin=angryscan_bin,
@@ -829,7 +916,7 @@ def run_ner_calibration(
     )
 
     # Pass 3: org_mode="standalone" on dev (for calibrating ru.legal_entity_name standalone branch)
-    standalone_cfg = [f'{plugin_id}={json.dumps({"org_mode": "standalone"})}']
+    standalone_cfg = [f'{plugin_id}={json.dumps({"org_mode": "standalone", **base_pi_cfg})}']
     standalone_dev_cands, standalone_rss_dev = _run_eval_text_pass(
         dev_records,
         angryscan_bin=angryscan_bin,
@@ -1031,13 +1118,11 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         dev_split_paths = list(args.dev_splits)
-        if not dev_split_paths:
+        tier_a_paths = list(args.tier_a_eval)
+        if not dev_split_paths and not tier_a_paths:
             for cand in (REPO_ROOT / "splits" / "dev", REPO_ROOT / ".cache" / "hosted_splits" / "dev"):
                 if cand.exists():
                     dev_split_paths.append(cand)
-
-        tier_a_paths = list(args.tier_a_eval)
-        if not tier_a_paths:
             for cand in (
                 REPO_ROOT / ".cache" / "tier_a_norm" / "nerel_eval.jsonl",
                 REPO_ROOT / ".cache" / "tier_a_norm" / "tab_eval.jsonl",

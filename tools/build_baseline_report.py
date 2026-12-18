@@ -372,8 +372,9 @@ def _extract_b1_telemetry(rep: dict[str, Any]) -> dict[str, Any]:
                     continue
                 if isinstance(cfg_obj.get("org_mode"), str):
                     org_mode = cfg_obj["org_mode"]
-                if isinstance(cfg_obj.get("max_concurrent_inferences"), int):
-                    max_conc = cfg_obj["max_concurrent_inferences"]
+                raw_max_conc = cfg_obj.get("max_concurrent_inferences")
+                if isinstance(raw_max_conc, int) and not isinstance(raw_max_conc, bool):
+                    max_conc = raw_max_conc
     faults = tel.get("plugin_faults")
     fault_count = len(faults) if isinstance(faults, list) else 0
     baseline_rss = tel.get("baseline_rss_mib")
