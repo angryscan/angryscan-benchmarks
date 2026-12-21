@@ -1699,6 +1699,7 @@ class EvalBoundary2Tests(unittest.TestCase):
                         "ads-extractor-sqlite.adsbundle",
                     ],
                     "pubkey_provided": True,
+                    "no_engines": False,
                 },
             )
             serialized = json.dumps(report, ensure_ascii=False)
@@ -1845,6 +1846,221 @@ class EvalBoundary2Tests(unittest.TestCase):
             self.assertIn("0xA5EC", md_text)
             self.assertTrue(baseline["boundary2"]["stdlib_stress_with_plugins"]["diagnostics"]["reveal_check"]["consistent"])
             self.assertIn("attempted_only", baseline["boundary2"]["stdlib_stress_with_plugins"]["diagnostics"])
+
+    def test_no_engines_forwarding_engine_telemetry_and_require_engine(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            docs_dir, manifest_path, _ = _create_synthetic_fixture(root)
+            ext_dir = root / "ext_corpus"
+            ext_dir.mkdir()
+            (ext_dir / "doc.txt").write_text("hello world\n", encoding="utf-8")
+
+            def _sample_engine_diag(
+                *,
+                include_backend: bool = True,
+                fallback_rule_count: int = 0,
+                compact_fallback_active: bool = False,
+            ) -> dict[str, Any]:
+                backends = (
+                    [
+                        {
+                            "backend_id": "vectorscan",
+                            "database_bytes": 1234567,
+                            "scratch_bytes": 65536,
+                            "claimed_rule_count": 63,
+                            "som_rule_count": 39,
+                            "end_only_rule_count": 24,
+                            "fallback_rule_count": fallback_rule_count,
+                            "compact_fallback_active": compact_fallback_active,
+                        }
+                    ]
+                    if include_backend
+                    else []
+                )
+                return {
+                    "rust_tier": "Empty" if include_backend else "Hybrid",
+                    "dense_dfa_status": "Empty",
+                    "regex_lane_rule_count": 0,
+                    "anchor_lane_rule_count": 12,
+                    "token_lane_rule_count": 18,
+                    "active_backends": backends,
+                    "total_rules": 103,
+                    "user_regex_diagnostics": [],
+                    "estimated_rust_fallback_rules": fallback_rule_count,
+                    "warnings": [],
+                }
+
+            seen_scan_cmds: list[list[str]] = []
+
+            def _make_cli(engine_diag: dict[str, Any] | None, *, hgu: int = 0) -> eval_boundary2.CliRunner:
+                def _runner(cmd: list[str]) -> eval_boundary2.CliResult:
+                    if "scan" in cmd:
+                        seen_scan_cmds.append(list(cmd))
+                        out_arg = _parse_cli_arg(cmd, "-o")
+                        if out_arg is not None:
+                            row = {
+                                "object_id": 1,
+                                "source_uri": (docs_dir / "txt/stdlib_prose_main.txt").resolve().as_uri(),
+                                "detector_key": "ru.inn.10",
+                                "raw_value": "7707083893",
+                                "locator": "bytes 0..10",
+                                "format": "txt",
+                            }
+                            Path(out_arg).write_text(json.dumps(row) + "\n", encoding="utf-8")
+                        summary_obj: dict[str, Any] = {
+                            "scan_ulid": "01TESTENGINE00000000000000",
+                            "discovered_objects": 1,
+                            "skipped_objects": 0,
+                            "errored_objects": 0,
+                            "hybrid_gave_up_count": hgu,
+                        }
+                        if engine_diag is not None:
+                            summary_obj["engine_diagnostics"] = engine_diag
+                        return eval_boundary2.CliResult(0, stdout=json.dumps(summary_obj))
+                    if "reveal" in cmd:
+                        return eval_boundary2.CliResult(
+                            0,
+                            stdout=json.dumps(
+                                {
+                                    "scan_ulid": "01TESTENGINE00000000000000",
+                                    "object_id": 1,
+                                    "findings": [
+                                        {
+                                            "detector_key": "ru.inn.10",
+                                            "outcome": "revealed",
+                                            "verify_status": "verified",
+                                            "matched_value": "7707083893",
+                                        }
+                                    ],
+                                }
+                            ),
+                        )
+                    return eval_boundary2.CliResult(0, stdout="{}")
+
+                return _runner
+
+            # 1) Synthetic mode with no_engines=True + check_reveal=True: every `angryscan scan` call gets --no-engines
+            seen_scan_cmds.clear()
+            rep_no_eng = eval_boundary2.evaluate_boundary2(
+                tier="synthetic",
+                manifest_path=manifest_path,
+                documents_dir=docs_dir,
+                angryscan_bin=Path("/fake/angryscan"),
+                packs=[root / "packs"],
+                pubkeys=[root / "packs.pub"],
+                check_reveal=True,
+                no_engines=True,
+                cli_runner=_make_cli(_sample_engine_diag(include_backend=False), hgu=2),
+                record_scanner=lambda fields, prof: [],
+                bootstrap_b=1000,
+            )
+            self.assertGreaterEqual(len(seen_scan_cmds), 5)
+            for sc in seen_scan_cmds:
+                self.assertIn("--no-engines", sc, msg=f"Missing --no-engines in scan cmd: {sc}")
+            self.assertTrue(rep_no_eng["plugins"]["no_engines"])
+            et_bal = rep_no_eng["diagnostics"]["engine_telemetry"]["balanced"]
+            self.assertEqual(et_bal["hybrid_gave_up_count"], 2)
+            self.assertEqual(et_bal["rust_tier"], "Hybrid")
+            self.assertEqual(et_bal["active_backends"], [])
+
+            # 2) Synthetic mode with require_engine="vectorscan": passes when active & clean
+            rep_req_ok = eval_boundary2.evaluate_boundary2(
+                tier="synthetic",
+                manifest_path=manifest_path,
+                documents_dir=docs_dir,
+                angryscan_bin=Path("/fake/angryscan"),
+                packs=[root / "packs"],
+                pubkeys=[root / "packs.pub"],
+                require_engine="vectorscan",
+                cli_runner=_make_cli(_sample_engine_diag(include_backend=True), hgu=0),
+                record_scanner=lambda fields, prof: [],
+                bootstrap_b=1000,
+            )
+            self.assertFalse(rep_req_ok["plugins"]["no_engines"])
+            self.assertEqual(
+                rep_req_ok["diagnostics"]["engine_telemetry"]["balanced"]["active_backends"][0]["backend_id"],
+                "vectorscan",
+            )
+            self.assertEqual(
+                rep_req_ok["diagnostics"]["engine_telemetry"]["high_recall"]["rust_tier"],
+                "Empty",
+            )
+
+            # 3) Synthetic mode with require_engine="vectorscan": fails on missing backend / compact_fallback / fallback_rules
+            with self.assertRaises(RuntimeError):
+                eval_boundary2.evaluate_boundary2(
+                    tier="synthetic",
+                    manifest_path=manifest_path,
+                    documents_dir=docs_dir,
+                    angryscan_bin=Path("/fake/angryscan"),
+                    packs=[root / "packs"],
+                    pubkeys=[root / "packs.pub"],
+                    require_engine="vectorscan",
+                    cli_runner=_make_cli(_sample_engine_diag(include_backend=False)),
+                    record_scanner=lambda fields, prof: [],
+                    bootstrap_b=1000,
+                )
+            with self.assertRaises(RuntimeError):
+                eval_boundary2.evaluate_boundary2(
+                    tier="synthetic",
+                    manifest_path=manifest_path,
+                    documents_dir=docs_dir,
+                    angryscan_bin=Path("/fake/angryscan"),
+                    packs=[root / "packs"],
+                    pubkeys=[root / "packs.pub"],
+                    require_engine="vectorscan",
+                    cli_runner=_make_cli(_sample_engine_diag(compact_fallback_active=True)),
+                    record_scanner=lambda fields, prof: [],
+                    bootstrap_b=1000,
+                )
+            with self.assertRaises(RuntimeError):
+                eval_boundary2.evaluate_boundary2(
+                    tier="synthetic",
+                    manifest_path=manifest_path,
+                    documents_dir=docs_dir,
+                    angryscan_bin=Path("/fake/angryscan"),
+                    packs=[root / "packs"],
+                    pubkeys=[root / "packs.pub"],
+                    require_engine="vectorscan",
+                    cli_runner=_make_cli(_sample_engine_diag(fallback_rule_count=1)),
+                    record_scanner=lambda fields, prof: [],
+                    bootstrap_b=1000,
+                )
+
+            # 4) Protected mode forwards --no-engines, stores engine_telemetry, and enforces require_engine
+            seen_scan_cmds.clear()
+            rep_prot = eval_boundary2.evaluate_boundary2(
+                tier="tier_c",
+                external_dir=ext_dir,
+                angryscan_bin=Path("/fake/angryscan"),
+                packs=[root / "packs"],
+                pubkeys=[root / "packs.pub"],
+                no_engines=True,
+                cli_runner=_make_cli(_sample_engine_diag(include_backend=False), hgu=1),
+                bootstrap_b=1000,
+            )
+            self.assertEqual(len(seen_scan_cmds), 2)
+            for sc in seen_scan_cmds:
+                self.assertIn("--no-engines", sc)
+            self.assertTrue(rep_prot["plugins"]["no_engines"])
+            self.assertEqual(rep_prot["diagnostics"]["engine_telemetry"]["balanced"]["hybrid_gave_up_count"], 1)
+
+            with self.assertRaises(RuntimeError):
+                eval_boundary2.evaluate_boundary2(
+                    tier="tier_c",
+                    external_dir=ext_dir,
+                    angryscan_bin=Path("/fake/angryscan"),
+                    packs=[root / "packs"],
+                    pubkeys=[root / "packs.pub"],
+                    require_engine="vectorscan",
+                    cli_runner=_make_cli(None),
+                    bootstrap_b=1000,
+                )
+
+            # 5) CLI parser accepts --no-engines and --require-engine
+            parsed = eval_boundary2.build_parser().parse_args(["--no-engines", "--require-engine", "vectorscan"])
+            self.assertTrue(parsed.no_engines)
+            self.assertEqual(parsed.require_engine, "vectorscan")
 
 
 if __name__ == "__main__":
