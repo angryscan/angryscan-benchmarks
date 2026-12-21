@@ -28,6 +28,7 @@ _PLUGIN_RUN_SUFFIXES: tuple[str, ...] = (
     "_plugins",
     "_ner_boost",
     "_ner_standalone",
+    "_vectorscan",
 )
 _M3B_MAX_DELTA_RSS_MIB: float = 400.0
 _M3A_TIER_SHIFT_NOTES: tuple[str, ...] = (
@@ -71,6 +72,16 @@ def _sanitize_boundary1_report(rep: dict[str, Any]) -> dict[str, Any]:
                 sec = dict(sec)
                 sec["items"] = []
                 diag[key] = sec
+    tel = cleaned.get("telemetry")
+    if isinstance(tel, dict):
+        tel = dict(tel)
+        if isinstance(tel.get("engine_diagnostics"), dict):
+            tel["engine_diagnostics"] = _sanitize_vectorscan_payload(tel["engine_diagnostics"])
+        if isinstance(tel.get("engine_diagnostics_by_profile"), dict):
+            tel["engine_diagnostics_by_profile"] = _sanitize_vectorscan_payload(
+                tel["engine_diagnostics_by_profile"]
+            )
+        cleaned["telemetry"] = tel
     return cleaned
 
 
@@ -95,6 +106,16 @@ def _sanitize_boundary2_report(rep: dict[str, Any], *, allow_disabled_reveal: bo
     cleaned_diag = dict(cleaned.get("diagnostics") or {})
     cleaned_diag["attempted_only"] = _sanitize_value(attempted_only)
     cleaned_diag["reveal_check"] = _sanitize_value(reveal_check)
+    if isinstance(cleaned_diag.get("engine_telemetry"), dict):
+        cleaned_diag["engine_telemetry"] = _sanitize_vectorscan_payload(cleaned_diag["engine_telemetry"])
+    if isinstance(cleaned_diag.get("scan_summaries"), dict):
+        clean_ss = dict(cleaned_diag["scan_summaries"])
+        for prof_k, ss_val in clean_ss.items():
+            if isinstance(ss_val, dict) and isinstance(ss_val.get("engine_diagnostics"), dict):
+                ss_copy = dict(ss_val)
+                ss_copy["engine_diagnostics"] = _sanitize_vectorscan_payload(ss_copy["engine_diagnostics"])
+                clean_ss[prof_k] = ss_copy
+        cleaned_diag["scan_summaries"] = clean_ss
     cleaned["diagnostics"] = cleaned_diag
     return cleaned
 
@@ -498,6 +519,14 @@ def _normalize_parity_checks(
         if list_items is not None:
             for idx, item in enumerate(list_items):
                 if not isinstance(item, dict):
+                    _add(
+                        {
+                            "contour": f"check_{idx}",
+                            "profile": "all",
+                            "passed": False,
+                            "diff_count": None,
+                        }
+                    )
                     continue
                 _add(
                     _parse_parity_entry(
@@ -532,7 +561,7 @@ def _normalize_parity_checks(
             _add(
                 _parse_parity_entry(
                     pcheck,
-                    default_contour=f"B1 `{b1_key}`",
+                    default_contour=f"B1 {b1_key}",
                     default_profile="balanced+high_recall",
                 )
             )
@@ -587,23 +616,31 @@ def _build_m3b_vectorscan_summary(
         eng_tel_profiles = eng_tel_raw if isinstance(eng_tel_raw, dict) else {}
         expects_vs = _b2_suite_expects_vectorscan(suite_key, rep)
 
+        headline_raw = rep.get("headline")
+        headline_profiles = (
+            headline_raw.get("profiles")
+            if isinstance(headline_raw, dict) and isinstance(headline_raw.get("profiles"), dict)
+            else {}
+        )
+        attempted_profiles = diag.get("attempted_only") if isinstance(diag.get("attempted_only"), dict) else {}
+        expected_vs_profiles: set[str] = {str(k) for k in headline_profiles.keys()} | {
+            str(k) for k in attempted_profiles.keys()
+        }
+
         suite_profiles: dict[str, Any] = {}
         for prof in ("balanced", "high_recall"):
             et = eng_tel_profiles.get(prof) if isinstance(eng_tel_profiles.get(prof), dict) else None
             lt = loc_profiles.get(prof) if isinstance(loc_profiles.get(prof), dict) else None
             if et is None and lt is None:
+                if expects_vs and prof in expected_vs_profiles:
+                    b2_vs_no_fallback_checks.append(False)
+                    b2_hgu_zero_checks.append(False)
                 continue
 
             hgu_val: int | None = None
             rust_tier: str | None = None
             active_backends: list[dict[str, Any]] = []
             if isinstance(et, dict):
-                raw_hgu = et.get("hybrid_gave_up_count")
-                if _is_exact_int(raw_hgu):
-                    hgu_val = int(raw_hgu)
-                    b2_hgu_zero_checks.append(hgu_val == 0)
-                elif expects_vs:
-                    b2_hgu_zero_checks.append(False)
                 rt = et.get("rust_tier")
                 if isinstance(rt, str):
                     rust_tier = rt
@@ -615,7 +652,14 @@ def _build_m3b_vectorscan_summary(
                         if isinstance(b, dict)
                     ]
                 vs_backends = [b for b in active_backends if b.get("backend_id") == "vectorscan"]
+                raw_hgu = et.get("hybrid_gave_up_count")
+                if _is_exact_int(raw_hgu):
+                    hgu_val = int(raw_hgu)
                 if expects_vs or vs_backends:
+                    if hgu_val is not None:
+                        b2_hgu_zero_checks.append(hgu_val == 0)
+                    else:
+                        b2_hgu_zero_checks.append(False)
                     if not vs_backends:
                         b2_vs_no_fallback_checks.append(False)
                     else:
@@ -638,10 +682,13 @@ def _build_m3b_vectorscan_summary(
                 b2_vs_no_fallback_checks.append(False)
                 b2_hgu_zero_checks.append(False)
 
-            utf8_span_count = int(lt.get("utf8_span_count") or 0) if isinstance(lt, dict) else 0
-            unrecognized_count = int(lt.get("unrecognized_count") or 0) if isinstance(lt, dict) else 0
             if isinstance(lt, dict):
+                utf8_span_count: int | None = int(lt.get("utf8_span_count") or 0)
+                unrecognized_count: int | None = int(lt.get("unrecognized_count") or 0)
                 all_unrecognized_zero.append(unrecognized_count == 0)
+            else:
+                utf8_span_count = None
+                unrecognized_count = None
 
             suite_profiles[prof] = {
                 "hybrid_gave_up_count": hgu_val,
@@ -652,21 +699,27 @@ def _build_m3b_vectorscan_summary(
                 "unrecognized_count": unrecognized_count,
             }
 
-        if expects_vs and not suite_profiles:
-            b2_vs_no_fallback_checks.append(False)
-            b2_hgu_zero_checks.append(False)
+        if expects_vs:
+            for extra_prof in sorted(expected_vs_profiles - {"balanced", "high_recall"}):
+                if not isinstance(eng_tel_profiles.get(extra_prof), dict):
+                    b2_vs_no_fallback_checks.append(False)
+                    b2_hgu_zero_checks.append(False)
+            if not suite_profiles:
+                b2_vs_no_fallback_checks.append(False)
+                b2_hgu_zero_checks.append(False)
 
         if suite_profiles:
             combined_b2_engine_telemetry[suite_key] = suite_profiles
 
+    has_bench = isinstance(sanitized_bench, dict)
     bench_runs = (
         sanitized_bench.get("runs")
-        if isinstance(sanitized_bench, dict) and isinstance(sanitized_bench.get("runs"), list)
+        if has_bench and isinstance(sanitized_bench.get("runs"), list)
         else []
     )
     reported_bench_gates = (
         sanitized_bench.get("gates")
-        if isinstance(sanitized_bench, dict) and isinstance(sanitized_bench.get("gates"), dict)
+        if has_bench and isinstance(sanitized_bench.get("gates"), dict)
         else {}
     )
     recomputed_bench_gates = _evaluate_vectorscan_bench_gates(bench_runs) if bench_runs else {}
@@ -716,6 +769,8 @@ def _build_m3b_vectorscan_summary(
     )
     applicable = [g for g in gate_values if g is not None]
     all_passed = bool(applicable) and all(applicable)
+    if has_bench and (not bench_runs or reported_bench_gates.get("all_passed") is False):
+        all_passed = False
 
     gates: dict[str, Any] = {
         "parity_zero_diff": parity_zero_diff,
@@ -1270,22 +1325,45 @@ def format_baseline_markdown(baseline: dict[str, Any]) -> str:
                 rust = run.get("pure_rust") or {}
                 vs = run.get("vectorscan") or {}
                 vs_ed = vs.get("engine_diagnostics") or {}
-                vs_backends = vs_ed.get("active_backends") or []
-                vs_b = next(
-                    (b for b in vs_backends if isinstance(b, dict) and b.get("backend_id") == "vectorscan"),
-                    None,
-                )
-                db_scratch = (
-                    f"{_fmt_bytes(vs_b.get('database_bytes'))} / {_fmt_bytes(vs_b.get('scratch_bytes'))}"
-                    if isinstance(vs_b, dict)
-                    else "n/a"
-                )
+                raw_vs_backends = vs_ed.get("active_backends") or []
+                vs_backends = [
+                    b
+                    for b in raw_vs_backends
+                    if isinstance(b, dict) and b.get("backend_id") == "vectorscan"
+                ]
+                if vs_backends:
+                    db_vals = [
+                        int(b["database_bytes"])
+                        for b in vs_backends
+                        if _is_exact_int(b.get("database_bytes"))
+                    ]
+                    sc_vals = [
+                        int(b["scratch_bytes"])
+                        for b in vs_backends
+                        if _is_exact_int(b.get("scratch_bytes"))
+                    ]
+                    db_scratch = (
+                        f"{_fmt_bytes(sum(db_vals) if db_vals else None)} / "
+                        f"{_fmt_bytes(sum(sc_vals) if sc_vals else None)}"
+                    )
+                    frc_vals = [
+                        int(b["fallback_rule_count"])
+                        for b in vs_backends
+                        if _is_exact_int(b.get("fallback_rule_count"))
+                    ]
+                    frc_total: int | None = sum(frc_vals) if frc_vals else None
+                else:
+                    db_scratch = "n/a"
+                    frc_total = None
                 rust_tier = vs_ed.get("rust_tier") or "n/a"
-                fallback_rules = (
-                    vs_b.get("fallback_rule_count")
-                    if isinstance(vs_b, dict) and vs_b.get("fallback_rule_count") is not None
-                    else vs_ed.get("estimated_rust_fallback_rules")
-                )
+                erf_raw = vs_ed.get("estimated_rust_fallback_rules")
+                erf_val: int | None = int(erf_raw) if _is_exact_int(erf_raw) else None
+                if frc_total is not None and erf_val is not None:
+                    fallback_rules: int | None = max(frc_total, erf_val)
+                elif frc_total is not None:
+                    fallback_rules = frc_total
+                else:
+                    fallback_rules = erf_val
                 speedup = run.get("speedup_ratio")
                 speedup_str = (
                     f"{float(speedup):.2f}x"
@@ -1329,7 +1407,7 @@ def format_baseline_markdown(baseline: dict[str, Any]) -> str:
                         f"| `{suite_key}` | `{prof}` | `{p_info.get('rust_tier') or 'n/a'}` "
                         f"| `{backends_str}` | {_fmt_opt(p_info.get('hybrid_gave_up_count'))} "
                         f"| {_fmt_opt(p_info.get('utf8_span_count'))} | {_fmt_opt(p_info.get('unrecognized_count'))} "
-                        f"| `{p_info.get('reveal_consistent')}` |"
+                        f"| {_fmt_opt(p_info.get('reveal_consistent'))} |"
                     )
 
         vs_gates = vs_sec.get("gates") or {}

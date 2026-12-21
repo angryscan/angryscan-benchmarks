@@ -1027,7 +1027,9 @@ class BuildBaselineReportVectorscanTests(unittest.TestCase):
         )
         self.assertNotIn("1.00x", md_f8)
         self.assertNotIn("| None |", md_f8)
+        self.assertNotIn("| `None` |", md_f8)
         self.assertIn("| `c1` | `p1` | `False` | n/a |", md_f8)
+        self.assertIn("| `suite1` | `balanced` | `n/a` | `none` | n/a | n/a | n/a | n/a |", md_f8)
 
     def test_f3_n2_isolated_b2_fallback_missing_telemetry_and_disabled_reveal_e2e(self) -> None:
         valid_vs_backend = {
@@ -1153,6 +1155,291 @@ class BuildBaselineReportVectorscanTests(unittest.TestCase):
             self.assertTrue(gates["boundary2_utf8_span_unrecognized_zero"])
             self.assertFalse(gates["boundary2_reveal_consistent"])
             self.assertFalse(gates["all_passed"])
+
+    def test_gate_b1_fixes_sanitization_hgu_scope_profiles_speedup_and_markdown(self) -> None:
+        # F11: non-string dict warning in engine_diagnostics.warnings strips PII and host paths
+        raw_warn_bench = _make_pack_bench_json()
+        raw_warn_bench["engine_diagnostics"]["warnings"] = [
+            "path /home/secretuser/a.so",
+            {"raw_value": "SECRET_PII_IN_WARN", "input_path": "/tmp/secret.txt", "note": "/home/secretuser/b"},
+        ]
+        san_warn_bench = bench_vectorscan.sanitize_bench_run(raw_warn_bench)
+        ser_warn_bench = json.dumps(san_warn_bench)
+        self.assertNotIn("SECRET_PII_IN_WARN", ser_warn_bench)
+        self.assertNotIn("/home/secretuser", ser_warn_bench)
+        self.assertNotIn("/tmp/secret.txt", ser_warn_bench)
+
+        # F4/F16: non-dict entry in evaluate_bench_gates fails closed without AttributeError
+        g_nondict = bench_vectorscan.evaluate_bench_gates(["not-a-dict"])  # type: ignore[list-item]
+        self.assertFalse(g_nondict["findings_parity_zero_diff"])
+        self.assertFalse(g_nondict["vectorscan_active_no_fallback"])
+        self.assertFalse(g_nondict["hybrid_gave_up_zero"])
+        self.assertFalse(g_nondict["all_passed"])
+
+        # F6: evaluate_bench_gates recomputes vs_tp / rust_tp and rejects spoofed speedup or <=0 throughput
+        rust_ok = bench_vectorscan.sanitize_bench_run(
+            _make_pack_bench_json(findings=5, throughput_mib_s=10.0, vectorscan_active=False)
+        )
+        vs_slow = bench_vectorscan.sanitize_bench_run(
+            _make_pack_bench_json(findings=5, throughput_mib_s=12.0, vectorscan_active=True)
+        )
+        g_spoof = bench_vectorscan.evaluate_bench_gates(
+            [{"corpus": "clean_32mib", "threads": 1, "pure_rust": rust_ok, "vectorscan": vs_slow, "speedup_ratio": 2.5}]
+        )
+        self.assertFalse(g_spoof["speedup_clean_and_hosted_ge_1_5x"])
+        self.assertFalse(g_spoof["all_passed"])
+
+        rust_zero = dict(rust_ok, throughput_mib_s=0.0)
+        g_zero = bench_vectorscan.evaluate_bench_gates(
+            [{"corpus": "clean_32mib", "threads": 1, "pure_rust": rust_zero, "vectorscan": vs_slow, "speedup_ratio": 2.5}]
+        )
+        self.assertFalse(g_zero["speedup_clean_and_hosted_ge_1_5x"])
+        self.assertFalse(g_zero["all_passed"])
+
+        # F4/F16: empty bench_runs or reported_bench_gates.all_passed=False fails closed; non-dict parity check fails closed
+        s_empty_bench = build_baseline_report._build_m3b_vectorscan_summary(
+            vectorscan_bench={"runs": [], "gates": {"all_passed": True}},
+            parity_gate={"checks": [{"contour": "c1", "profile": "balanced", "passed": True, "diff_count": 0}], "all_passed": True},
+            b1_out={},
+            b2_out={},
+        )
+        self.assertFalse(s_empty_bench["gates"]["all_passed"])
+
+        s_rep_false = build_baseline_report._build_m3b_vectorscan_summary(
+            vectorscan_bench={
+                "runs": [
+                    {
+                        "corpus": "clean_32mib",
+                        "threads": 1,
+                        "pure_rust": rust_ok,
+                        "vectorscan": bench_vectorscan.sanitize_bench_run(
+                            _make_pack_bench_json(findings=5, throughput_mib_s=20.0, vectorscan_active=True)
+                        ),
+                        "speedup_ratio": 2.0,
+                    }
+                ],
+                "gates": {"all_passed": False},
+            },
+            parity_gate=None,
+            b1_out={},
+            b2_out={},
+        )
+        self.assertFalse(s_rep_false["gates"]["all_passed"])
+
+        s_bad_parity_item = build_baseline_report._build_m3b_vectorscan_summary(
+            vectorscan_bench=None,
+            parity_gate={"checks": [{"contour": "c1", "profile": "balanced", "passed": True, "diff_count": 0}, "bad_item"]},
+            b1_out={},
+            b2_out={},
+        )
+        self.assertEqual(len(s_bad_parity_item["parity_checks"]), 2)
+        self.assertFalse(s_bad_parity_item["parity_checks"][1]["passed"])
+        self.assertIsNone(s_bad_parity_item["parity_checks"][1]["diff_count"])
+        self.assertFalse(s_bad_parity_item["gates"]["parity_zero_diff"])
+        self.assertFalse(s_bad_parity_item["gates"]["all_passed"])
+
+        # F14: pure-Rust B2 suite (no_engines=True, hgu=3) paired with clean Vectorscan B2 suite (hgu=0) -> hybrid_gave_up_zero stays True
+        valid_vs_backend = {
+            "backend_id": "vectorscan",
+            "database_bytes": 2_159_872,
+            "scratch_bytes": 27_973,
+            "fallback_rule_count": 0,
+            "compact_fallback_active": False,
+        }
+        b2_pure_rust = {
+            "plugins": {"no_engines": True, "bundles_installed": []},
+            "headline": {"profiles": {"balanced": {}, "high_recall": {}}},
+            "diagnostics": {
+                "reveal_check": {"enabled": True, "consistent": True},
+                "engine_telemetry": {
+                    "balanced": {"hybrid_gave_up_count": 3, "rust_tier": "Hybrid", "active_backends": []},
+                    "high_recall": {"hybrid_gave_up_count": 2, "rust_tier": "Hybrid", "active_backends": []},
+                },
+            },
+        }
+        b2_clean_vs = {
+            "plugins": {"no_engines": False, "bundles_installed": ["ads-engine-vectorscan.adsbundle"]},
+            "headline": {"profiles": {"balanced": {}, "high_recall": {}}},
+            "diagnostics": {
+                "reveal_check": {"enabled": True, "consistent": True},
+                "engine_telemetry": {
+                    "balanced": {
+                        "hybrid_gave_up_count": 0,
+                        "rust_tier": "Empty",
+                        "estimated_rust_fallback_rules": 0,
+                        "active_backends": [valid_vs_backend],
+                    },
+                    "high_recall": {
+                        "hybrid_gave_up_count": 0,
+                        "rust_tier": "Empty",
+                        "estimated_rust_fallback_rules": 0,
+                        "active_backends": [valid_vs_backend],
+                    },
+                },
+            },
+        }
+        s_paired = build_baseline_report._build_m3b_vectorscan_summary(
+            vectorscan_bench=None,
+            parity_gate=None,
+            b1_out={},
+            b2_out={"stdlib_stress": b2_pure_rust, "stdlib_stress_vectorscan": b2_clean_vs},
+        )
+        self.assertTrue(s_paired["gates"]["hybrid_gave_up_zero"])
+        self.assertTrue(s_paired["gates"]["vectorscan_active_no_fallback"])
+        self.assertTrue(s_paired["gates"]["all_passed"])
+        # F7: lt is None -> utf8_span_count and unrecognized_count remain None
+        self.assertIsNone(
+            s_paired["combined_b2_engine_telemetry"]["stdlib_stress_vectorscan"]["balanced"]["utf8_span_count"]
+        )
+        self.assertIsNone(
+            s_paired["combined_b2_engine_telemetry"]["stdlib_stress_vectorscan"]["balanced"]["unrecognized_count"]
+        )
+
+        # F5: expects_vs=True with high_recall in headline.profiles but missing in engine_telemetry -> fails closed
+        b2_missing_hr = {
+            "plugins": {"no_engines": False, "bundles_installed": ["ads-engine-vectorscan.adsbundle"]},
+            "headline": {"profiles": {"balanced": {}, "high_recall": {}}},
+            "diagnostics": {
+                "reveal_check": {"enabled": True, "consistent": True},
+                "engine_telemetry": {
+                    "balanced": {
+                        "hybrid_gave_up_count": 0,
+                        "rust_tier": "Empty",
+                        "estimated_rust_fallback_rules": 0,
+                        "active_backends": [valid_vs_backend],
+                    }
+                },
+            },
+        }
+        s_miss_hr = build_baseline_report._build_m3b_vectorscan_summary(
+            vectorscan_bench=None,
+            parity_gate=None,
+            b1_out={},
+            b2_out={"stdlib_stress_vectorscan": b2_missing_hr},
+        )
+        self.assertFalse(s_miss_hr["gates"]["vectorscan_active_no_fallback"])
+        self.assertFalse(s_miss_hr["gates"]["hybrid_gave_up_zero"])
+        self.assertFalse(s_miss_hr["gates"]["all_passed"])
+
+        # F10/F18: _vectorscan in _PLUGIN_RUN_SUFFIXES
+        self.assertIn("_vectorscan", build_baseline_report._PLUGIN_RUN_SUFFIXES)
+
+        # F3/F13 & F15 & F8/F19: B1/B2 engine_diagnostics.warnings host paths stripped, B1 parity_check renders without double backticks,
+        # and Throughput & Memory aggregates fallback_rule_count / estimated_rust_fallback_rules
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            b1_raw = {
+                "boundary": "boundary_1",
+                "headline": {
+                    "profiles": {
+                        "balanced": {
+                            "exact": {"micro": {"tp": 1, "fp": 0, "fn": 0, "precision": 1.0, "recall": 1.0, "f1": 1.0}},
+                            "overlap": {"micro": {"tp": 1, "fp": 0, "fn": 0, "precision": 1.0, "recall": 1.0, "f1": 1.0}},
+                        }
+                    }
+                },
+                "diagnostics": {"parity_check": {"passed": True, "diff_count": 0}},
+                "telemetry": {
+                    "backend": "eval_text",
+                    "plugins_enabled": False,
+                    "engines_enabled": True,
+                    "engine_diagnostics": {
+                        "warnings": ["failed /home/secretuser/b1.so", "tmp /tmp/b1.bin"],
+                    },
+                    "engine_diagnostics_by_profile": {
+                        "balanced": {"warnings": ["prof /home/secretuser/prof.so"]},
+                    },
+                },
+            }
+            b2_raw = {
+                "boundary": "boundary_2",
+                "headline": {
+                    "profiles": {
+                        "balanced": {"builtin": {"micro": {"precision": 1.0, "recall": 1.0, "f1": 1.0}}},
+                    }
+                },
+                "diagnostics": {
+                    "attempted_only": {
+                        "balanced": {"builtin": {"micro": {"precision": 1.0, "recall": 1.0, "f1": 1.0}}}
+                    },
+                    "reveal_check": {"enabled": True, "consistent": True, "checked_objects": 1},
+                    "engine_telemetry": {
+                        "balanced": {
+                            "hybrid_gave_up_count": 0,
+                            "rust_tier": "Empty",
+                            "estimated_rust_fallback_rules": 0,
+                            "active_backends": [valid_vs_backend],
+                            "engine_diagnostics": {"warnings": ["b2 /home/secretuser/b2.so", "b2 /tmp/b2.bin"]},
+                        }
+                    },
+                    "scan_summaries": {
+                        "balanced": {
+                            "engine_diagnostics": {"warnings": ["ss /home/secretuser/ss.so", "ss /tmp/ss.bin"]}
+                        }
+                    },
+                },
+            }
+            b1_p = root / "b1.json"
+            b2_p = root / "b2.json"
+            b1_p.write_text(json.dumps(b1_raw), encoding="utf-8")
+            b2_p.write_text(json.dumps(b2_raw), encoding="utf-8")
+
+            rep = build_baseline_report.build_baseline_report(
+                boundary1_paths={"nerel_vs": b1_p},
+                boundary2_paths={"stdlib_stress_vectorscan": b2_p},
+                schema_version="m3b-vectorscan-baseline-v1",
+                title="Sanitization & Parity Render Check",
+            )
+            ser_rep = json.dumps(rep)
+            self.assertNotIn("/home/secretuser", ser_rep)
+            self.assertNotIn("/tmp/", ser_rep)
+            md_rep = build_baseline_report.format_baseline_markdown(rep)
+            self.assertIn("| `B1 nerel_vs` | `balanced+high_recall` | `True` | 0 |", md_rep)
+            self.assertNotIn("``", md_rep)
+
+        # F8/F19: Throughput & Memory table does not hide estimated_rust_fallback_rules > fallback_rule_count
+        md_fb = build_baseline_report.format_baseline_markdown(
+            {
+                "title": "Fallback Render",
+                "boundary1": {},
+                "boundary2": {},
+                "m3b_vectorscan_summary": {
+                    "bench_runs": [
+                        {
+                            "corpus": "clean_32mib",
+                            "threads": 1,
+                            "pure_rust": {"throughput_mib_s": 10.0, "peak_rss_mib": 100.0},
+                            "vectorscan": {
+                                "throughput_mib_s": 20.0,
+                                "peak_rss_mib": 110.0,
+                                "hybrid_gave_up_count": 0,
+                                "engine_diagnostics": {
+                                    "rust_tier": "Empty",
+                                    "estimated_rust_fallback_rules": 5,
+                                    "active_backends": [
+                                        {
+                                            "backend_id": "vectorscan",
+                                            "database_bytes": 1024,
+                                            "scratch_bytes": 512,
+                                            "fallback_rule_count": 0,
+                                        },
+                                        {
+                                            "backend_id": "vectorscan",
+                                            "database_bytes": 1024,
+                                            "scratch_bytes": 512,
+                                            "fallback_rule_count": 2,
+                                        },
+                                    ],
+                                },
+                            },
+                            "speedup_ratio": 2.0,
+                        }
+                    ],
+                    "gates": {"all_passed": False},
+                },
+            }
+        )
+        self.assertIn("| `Empty` | 5 | 0 |", md_fb)
 
 
 if __name__ == "__main__":

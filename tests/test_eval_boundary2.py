@@ -2062,6 +2062,97 @@ class EvalBoundary2Tests(unittest.TestCase):
             self.assertTrue(parsed.no_engines)
             self.assertEqual(parsed.require_engine, "vectorscan")
 
+    def test_extract_engine_telemetry_fail_closed_sanitization_and_multi_backend_validation(self) -> None:
+        # F1/F12: missing or invalid hybrid_gave_up_count / estimated_rust_fallback_rules -> None (not 0)
+        tel_missing = eval_boundary2._extract_engine_telemetry(
+            {
+                "engine_diagnostics": {
+                    "rust_tier": "Empty",
+                    "active_backends": [
+                        {
+                            "backend_id": "vectorscan",
+                            "database_bytes": 1000,
+                            "scratch_bytes": 512,
+                            "fallback_rule_count": 0,
+                            "compact_fallback_active": False,
+                        }
+                    ],
+                    "warnings": ["warn at /home/secretuser/plugin.so and /tmp/scratch.bin"],
+                    "user_regex_diagnostics": [{"raw_value": "SECRET_PII", "msg": "/tmp/rule.txt"}],
+                }
+            }
+        )
+        self.assertIsNone(tel_missing["hybrid_gave_up_count"])
+        self.assertIsNone(tel_missing["estimated_rust_fallback_rules"])
+        ser = json.dumps(tel_missing)
+        self.assertNotIn("/home/secretuser", ser)
+        self.assertNotIn("/tmp/", ser)
+        self.assertNotIn("SECRET_PII", ser)
+
+        # Bool / string values also produce None
+        tel_bad_types = eval_boundary2._extract_engine_telemetry(
+            {
+                "hybrid_gave_up_count": False,
+                "engine_diagnostics": {
+                    "estimated_rust_fallback_rules": True,
+                    "active_backends": [],
+                },
+            }
+        )
+        self.assertIsNone(tel_bad_types["hybrid_gave_up_count"])
+        self.assertIsNone(tel_bad_types["estimated_rust_fallback_rules"])
+
+        # End-to-end: eval_boundary2._extract_engine_telemetry -> build_baseline_report._build_m3b_vectorscan_summary
+        b2_rep = {
+            "plugins": {"no_engines": False, "bundles_installed": ["ads-engine-vectorscan.adsbundle"]},
+            "headline": {"profiles": {"balanced": {}}},
+            "diagnostics": {
+                "reveal_check": {"enabled": True, "consistent": True},
+                "engine_telemetry": {"balanced": tel_missing},
+            },
+        }
+        summary = build_baseline_report._build_m3b_vectorscan_summary(
+            vectorscan_bench=None,
+            parity_gate=None,
+            b1_out={},
+            b2_out={"stdlib_stress_vectorscan": b2_rep},
+        )
+        self.assertFalse(summary["gates"]["vectorscan_active_no_fallback"])
+        self.assertFalse(summary["gates"]["hybrid_gave_up_zero"])
+        self.assertFalse(summary["gates"]["all_passed"])
+
+        # F2/F17: _validate_required_engine fails on missing/nonzero estimated_rust_fallback_rules
+        with self.assertRaises(RuntimeError):
+            eval_boundary2._validate_required_engine(
+                tel_missing, require_engine="vectorscan", prof_name="balanced"
+            )
+
+        # F2/F17: _validate_required_engine checks ALL matched backends, not only the first
+        tel_multi = eval_boundary2._extract_engine_telemetry(
+            {
+                "hybrid_gave_up_count": 0,
+                "engine_diagnostics": {
+                    "estimated_rust_fallback_rules": 0,
+                    "active_backends": [
+                        {
+                            "backend_id": "vectorscan",
+                            "fallback_rule_count": 0,
+                            "compact_fallback_active": False,
+                        },
+                        {
+                            "backend_id": "vectorscan",
+                            "fallback_rule_count": 1,
+                            "compact_fallback_active": False,
+                        },
+                    ],
+                },
+            }
+        )
+        with self.assertRaises(RuntimeError):
+            eval_boundary2._validate_required_engine(
+                tel_multi, require_engine="vectorscan", prof_name="balanced"
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

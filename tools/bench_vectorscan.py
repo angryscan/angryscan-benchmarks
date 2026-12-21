@@ -275,7 +275,12 @@ def _sanitize_engine_diagnostics(raw_ed: Any) -> dict[str, Any]:
 
     raw_warnings = raw_ed.get("warnings")
     clean_warnings = (
-        [strip_host_paths(str(w)) for w in raw_warnings]
+        [
+            strip_host_paths(w)
+            if isinstance(w, str)
+            else json.dumps(sanitize_vectorscan_payload(w), ensure_ascii=False, sort_keys=True)
+            for w in raw_warnings
+        ]
         if isinstance(raw_warnings, list)
         else []
     )
@@ -400,9 +405,14 @@ def evaluate_bench_gates(results: list[dict[str, Any]]) -> dict[str, Any]:
     nerel_speedups: list[bool] = []
 
     for entry in results:
+        if not isinstance(entry, dict):
+            findings_parity_checks.append(False)
+            vs_active_checks.append(False)
+            hgu_checks.append(False)
+            continue
         corpus = str(entry.get("corpus") or "")
-        rust = entry.get("pure_rust") or {}
-        vs = entry.get("vectorscan") or {}
+        rust = entry.get("pure_rust") if isinstance(entry.get("pure_rust"), dict) else {}
+        vs = entry.get("vectorscan") if isinstance(entry.get("vectorscan"), dict) else {}
 
         findings_parity_checks.append(
             _is_exact_int(vs.get("findings"))
@@ -413,9 +423,25 @@ def evaluate_bench_gates(results: list[dict[str, Any]]) -> dict[str, Any]:
         hgu = vs.get("hybrid_gave_up_count")
         hgu_checks.append(_is_exact_int(hgu) and hgu == 0)
 
-        ratio = entry.get("speedup_ratio")
-        ratio_ok = _is_number(ratio) and math.isfinite(float(ratio))
-        ratio_val = float(ratio) if ratio_ok else 0.0
+        raw_ratio = entry.get("speedup_ratio")
+        recorded_ok = _is_number(raw_ratio) and math.isfinite(float(raw_ratio)) and float(raw_ratio) > 0.0
+        has_rust_tp = "throughput_mib_s" in rust
+        has_vs_tp = "throughput_mib_s" in vs
+        if has_rust_tp or has_vs_tp:
+            rust_tp = rust.get("throughput_mib_s")
+            vs_tp = vs.get("throughput_mib_s")
+            rust_tp_ok = _is_number(rust_tp) and math.isfinite(float(rust_tp)) and float(rust_tp) > 0.0
+            vs_tp_ok = _is_number(vs_tp) and math.isfinite(float(vs_tp)) and float(vs_tp) > 0.0
+            if rust_tp_ok and vs_tp_ok and recorded_ok:
+                recomputed = float(vs_tp) / float(rust_tp)
+                ratio_ok = math.isfinite(recomputed) and recomputed > 0.0
+                ratio_val = min(float(raw_ratio), recomputed) if ratio_ok else 0.0
+            else:
+                ratio_ok = False
+                ratio_val = 0.0
+        else:
+            ratio_ok = recorded_ok
+            ratio_val = float(raw_ratio) if ratio_ok else 0.0
         if corpus in CLEAN_AND_HOSTED_CORPORA:
             clean_hosted_speedups.append(ratio_ok and ratio_val >= SPEEDUP_CLEAN_AND_HOSTED_MIN)
         if corpus == NEREL_CORPUS_NAME:

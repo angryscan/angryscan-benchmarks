@@ -39,6 +39,7 @@ from _metrics import (  # noqa: E402
     span_iou,
     wilson_ci,
 )
+from bench_vectorscan import sanitize_vectorscan_payload  # noqa: E402
 from build_baseline_report import parse_plugin_config_entry  # noqa: E402
 
 # ---------------------------------------------------------------------------
@@ -1203,6 +1204,7 @@ class EvalTextSummary:
     docs: int
     hybrid_gave_up_count: int = 0
     engine_diagnostics: dict[str, Any] | None = None
+    hybrid_gave_up_count_present: bool | None = None
 
 
 def _parse_eval_text_profile(obj: Any) -> EvalTextProfileResult | None:
@@ -1252,19 +1254,19 @@ def parse_eval_text_summary_line(raw_line: str) -> EvalTextSummary:
         raise EvalTextError(f"Expected eval-text summary record, got: {raw_line[:200]!r}")
     rss_kib = int(obj.get("ru_maxrss_kib", 0))
     raw_hgu = obj.get("hybrid_gave_up_count")
-    hybrid_gave_up_count = (
-        int(raw_hgu)
-        if isinstance(raw_hgu, int) and not isinstance(raw_hgu, bool)
-        else 0
-    )
+    hgu_present = isinstance(raw_hgu, int) and not isinstance(raw_hgu, bool)
+    hybrid_gave_up_count = int(raw_hgu) if hgu_present else 0
     raw_ed = obj.get("engine_diagnostics")
-    engine_diagnostics = raw_ed if isinstance(raw_ed, dict) else None
+    engine_diagnostics = (
+        sanitize_vectorscan_payload(raw_ed) if isinstance(raw_ed, dict) else None
+    )
     return EvalTextSummary(
         ru_maxrss_kib=rss_kib,
         peak_rss_mib=round(normalize_ru_maxrss_to_mib(rss_kib, unit="kib"), 4),
         docs=int(obj.get("docs", 0)),
         hybrid_gave_up_count=hybrid_gave_up_count,
         engine_diagnostics=engine_diagnostics,
+        hybrid_gave_up_count_present=hgu_present,
     )
 
 
@@ -3141,7 +3143,7 @@ def _record_to_eval_text_input(rec: dict[str, Any], idx: int) -> tuple[str, str,
 
 def _validate_required_engine_eval_text(
     engine_diagnostics_by_profile: dict[str, dict[str, Any] | None],
-    hybrid_gave_up_by_profile: dict[str, int],
+    hybrid_gave_up_by_profile: dict[str, int | None],
     *,
     require_engine: str,
 ) -> None:
@@ -3155,30 +3157,37 @@ def _validate_required_engine_eval_text(
             )
         raw_backends = ed.get("active_backends")
         active_backends = [b for b in raw_backends if isinstance(b, dict)] if isinstance(raw_backends, list) else []
-        matched = next((b for b in active_backends if b.get("backend_id") == require_engine), None)
-        if matched is None:
+        matched_backends = [b for b in active_backends if b.get("backend_id") == require_engine]
+        if not matched_backends:
             found_ids = [b.get("backend_id") for b in active_backends]
             raise EvalTextError(
                 f"--require-engine {require_engine!r} failed for profile {prof_name!r}: "
                 f"backend not active (active_backends={found_ids})"
             )
-        if matched.get("compact_fallback_active") is not False:
+        for matched in matched_backends:
+            if matched.get("compact_fallback_active") is not False:
+                raise EvalTextError(
+                    f"--require-engine {require_engine!r} failed for profile {prof_name!r}: "
+                    f"compact_fallback_active={matched.get('compact_fallback_active')!r}"
+                )
+            frc = matched.get("fallback_rule_count")
+            if not isinstance(frc, int) or isinstance(frc, bool) or frc != 0:
+                raise EvalTextError(
+                    f"--require-engine {require_engine!r} failed for profile {prof_name!r}: "
+                    f"fallback_rule_count={frc!r} (expected 0)"
+                )
+        erf = ed.get("estimated_rust_fallback_rules")
+        if not isinstance(erf, int) or isinstance(erf, bool) or erf != 0:
             raise EvalTextError(
                 f"--require-engine {require_engine!r} failed for profile {prof_name!r}: "
-                f"compact_fallback_active={matched.get('compact_fallback_active')!r}"
-            )
-        frc = matched.get("fallback_rule_count")
-        if not isinstance(frc, int) or isinstance(frc, bool) or frc != 0:
-            raise EvalTextError(
-                f"--require-engine {require_engine!r} failed for profile {prof_name!r}: "
-                f"fallback_rule_count={frc!r} (expected 0)"
+                f"estimated_rust_fallback_rules={erf!r} (expected 0)"
             )
         if prof_name == "balanced":
-            hgu = hybrid_gave_up_by_profile.get("balanced", 0)
-            if hgu != 0:
+            hgu = hybrid_gave_up_by_profile.get("balanced")
+            if not isinstance(hgu, int) or isinstance(hgu, bool) or hgu != 0:
                 raise EvalTextError(
                     f"--require-engine {require_engine!r} failed for profile 'balanced': "
-                    f"hybrid_gave_up_count={hgu} (expected 0)"
+                    f"hybrid_gave_up_count={hgu!r} (expected 0)"
                 )
 
 
@@ -3406,6 +3415,10 @@ def evaluate_boundary1_eval_text(
         "balanced": None,
         "high_recall": None,
     }
+    hybrid_gave_up_for_gate: dict[str, int | None] = {
+        "balanced": None,
+        "high_recall": None,
+    }
     total_hybrid_gave_up = 0
     total_scan_ns = 0
 
@@ -3443,7 +3456,17 @@ def evaluate_boundary1_eval_text(
                 summary = client.close()
                 peak_rss_by_profile[prof_name] = summary.peak_rss_mib
                 hybrid_gave_up_by_profile[prof_name] = int(summary.hybrid_gave_up_count)
-                engine_diagnostics_by_profile[prof_name] = summary.engine_diagnostics
+                sanitized_ed = (
+                    sanitize_vectorscan_payload(summary.engine_diagnostics)
+                    if isinstance(summary.engine_diagnostics, dict)
+                    else None
+                )
+                engine_diagnostics_by_profile[prof_name] = sanitized_ed
+                hybrid_gave_up_for_gate[prof_name] = (
+                    None
+                    if (sanitized_ed is not None and summary.hybrid_gave_up_count_present is False)
+                    else int(summary.hybrid_gave_up_count)
+                )
             except Exception:
                 client.terminate()
                 raise
@@ -3482,8 +3505,20 @@ def evaluate_boundary1_eval_text(
             peak_rss_by_profile["high_recall"] = summary.peak_rss_mib
             hybrid_gave_up_by_profile["balanced"] = int(summary.hybrid_gave_up_count)
             hybrid_gave_up_by_profile["high_recall"] = int(summary.hybrid_gave_up_count)
-            engine_diagnostics_by_profile["balanced"] = summary.engine_diagnostics
-            engine_diagnostics_by_profile["high_recall"] = summary.engine_diagnostics
+            sanitized_ed = (
+                sanitize_vectorscan_payload(summary.engine_diagnostics)
+                if isinstance(summary.engine_diagnostics, dict)
+                else None
+            )
+            engine_diagnostics_by_profile["balanced"] = sanitized_ed
+            engine_diagnostics_by_profile["high_recall"] = sanitized_ed
+            hgu_gate_val = (
+                None
+                if (sanitized_ed is not None and summary.hybrid_gave_up_count_present is False)
+                else int(summary.hybrid_gave_up_count)
+            )
+            hybrid_gave_up_for_gate["balanced"] = hgu_gate_val
+            hybrid_gave_up_for_gate["high_recall"] = hgu_gate_val
             total_hybrid_gave_up = int(summary.hybrid_gave_up_count)
         except Exception:
             client.terminate()
@@ -3492,7 +3527,7 @@ def evaluate_boundary1_eval_text(
     if require_engine:
         _validate_required_engine_eval_text(
             engine_diagnostics_by_profile,
-            hybrid_gave_up_by_profile,
+            hybrid_gave_up_for_gate,
             require_engine=require_engine,
         )
 

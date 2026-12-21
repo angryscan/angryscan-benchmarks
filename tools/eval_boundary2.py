@@ -40,6 +40,7 @@ from _metrics import (  # noqa: E402
     prf_dict,
     wilson_ci,
 )
+from bench_vectorscan import sanitize_vectorscan_payload  # noqa: E402
 from eval_boundary1 import (  # noqa: E402
     ADS_PROFILE_BALANCED,
     ADS_PROFILE_HIGH_RECALL,
@@ -1066,17 +1067,19 @@ def _select_reveal_subset(
 def _extract_engine_telemetry(summary: dict[str, Any]) -> dict[str, Any]:
     """Extract sanitized engine telemetry from `angryscan scan --json` summary."""
     raw_hgu = summary.get("hybrid_gave_up_count")
-    hybrid_gave_up_count = (
+    hybrid_gave_up_count: int | None = (
         int(raw_hgu)
         if isinstance(raw_hgu, int) and not isinstance(raw_hgu, bool)
-        else 0
+        else None
     )
     raw_ed = summary.get("engine_diagnostics")
-    engine_diagnostics = raw_ed if isinstance(raw_ed, dict) else None
+    engine_diagnostics = (
+        sanitize_vectorscan_payload(raw_ed) if isinstance(raw_ed, dict) else None
+    )
 
     rust_tier: str | None = None
     active_backends: list[dict[str, Any]] = []
-    estimated_rust_fallback_rules = 0
+    estimated_rust_fallback_rules: int | None = None
     if engine_diagnostics is not None:
         rt = engine_diagnostics.get("rust_tier")
         if isinstance(rt, str):
@@ -1111,26 +1114,35 @@ def _validate_required_engine(
             "missing engine_diagnostics in scan summary"
         )
     active_backends = engine_telemetry.get("active_backends") or []
-    matched = next(
-        (b for b in active_backends if isinstance(b, dict) and b.get("backend_id") == require_engine),
-        None,
-    )
-    if matched is None:
+    matched_backends = [
+        b for b in active_backends if isinstance(b, dict) and b.get("backend_id") == require_engine
+    ]
+    if not matched_backends:
         found_ids = [b.get("backend_id") for b in active_backends if isinstance(b, dict)]
         raise RuntimeError(
             f"--require-engine {require_engine!r} failed for profile {prof_name!r}: "
             f"backend not active (active_backends={found_ids})"
         )
-    if matched.get("compact_fallback_active") is not False:
+    for matched in matched_backends:
+        if matched.get("compact_fallback_active") is not False:
+            raise RuntimeError(
+                f"--require-engine {require_engine!r} failed for profile {prof_name!r}: "
+                f"compact_fallback_active={matched.get('compact_fallback_active')!r}"
+            )
+        frc = matched.get("fallback_rule_count")
+        if not isinstance(frc, int) or isinstance(frc, bool) or frc != 0:
+            raise RuntimeError(
+                f"--require-engine {require_engine!r} failed for profile {prof_name!r}: "
+                f"fallback_rule_count={frc!r} (expected 0)"
+            )
+    if "estimated_rust_fallback_rules" in engine_telemetry:
+        erf = engine_telemetry.get("estimated_rust_fallback_rules")
+    else:
+        erf = ed.get("estimated_rust_fallback_rules")
+    if not isinstance(erf, int) or isinstance(erf, bool) or erf != 0:
         raise RuntimeError(
             f"--require-engine {require_engine!r} failed for profile {prof_name!r}: "
-            f"compact_fallback_active={matched.get('compact_fallback_active')!r}"
-        )
-    frc = matched.get("fallback_rule_count")
-    if not isinstance(frc, int) or isinstance(frc, bool) or frc != 0:
-        raise RuntimeError(
-            f"--require-engine {require_engine!r} failed for profile {prof_name!r}: "
-            f"fallback_rule_count={frc!r} (expected 0)"
+            f"estimated_rust_fallback_rules={erf!r} (expected 0)"
         )
 
 
@@ -2258,8 +2270,13 @@ def _evaluate_synthetic_boundary2(
                     telemetry_profiles[prof_name] = tel_summary
                     if not skipped_by_reason and tel_summary["by_skip_reason"]:
                         skipped_by_reason = dict(tel_summary["by_skip_reason"])
+                sanitized_batch_summary = dict(batch_summary)
+                if isinstance(sanitized_batch_summary.get("engine_diagnostics"), dict):
+                    sanitized_batch_summary["engine_diagnostics"] = sanitize_vectorscan_payload(
+                        sanitized_batch_summary["engine_diagnostics"]
+                    )
                 scan_summaries[prof_name] = {
-                    **batch_summary,
+                    **sanitized_batch_summary,
                     "skipped_by_reason": skipped_by_reason,
                     "wall_ms": wall_ms,
                 }

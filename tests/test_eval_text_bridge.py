@@ -1745,6 +1745,75 @@ class EnginePluginsAndParityGateTests(unittest.TestCase):
                 _client_factory=_make_factory(engine_diag=self._sample_engine_diagnostics(), bal_hgu=1),
             )
 
+        # 6) F2/F17: Fails when second matched vectorscan backend has fallback_rule_count > 0
+        diag_multi = self._sample_engine_diagnostics()
+        diag_multi["active_backends"].append(
+            {
+                "backend_id": "vectorscan",
+                "database_bytes": 100,
+                "scratch_bytes": 100,
+                "claimed_rule_count": 1,
+                "som_rule_count": 1,
+                "end_only_rule_count": 0,
+                "fallback_rule_count": 1,
+                "compact_fallback_active": False,
+            }
+        )
+        with self.assertRaises(eval_boundary1.EvalTextError):
+            eval_boundary1.evaluate_boundary1_eval_text(
+                records,
+                angryscan_bin=Path("/fake/angryscan"),
+                packs_dir=Path("/fake/packs"),
+                require_engine="vectorscan",
+                _client_factory=_make_factory(engine_diag=diag_multi, bal_hgu=0),
+            )
+
+        # 7) F2/F17: Fails when estimated_rust_fallback_rules != 0 or missing
+        diag_erf = self._sample_engine_diagnostics()
+        diag_erf["estimated_rust_fallback_rules"] = 2
+        with self.assertRaises(eval_boundary1.EvalTextError):
+            eval_boundary1.evaluate_boundary1_eval_text(
+                records,
+                angryscan_bin=Path("/fake/angryscan"),
+                packs_dir=Path("/fake/packs"),
+                require_engine="vectorscan",
+                _client_factory=_make_factory(engine_diag=diag_erf, bal_hgu=0),
+            )
+        diag_erf_missing = self._sample_engine_diagnostics()
+        diag_erf_missing.pop("estimated_rust_fallback_rules", None)
+        with self.assertRaises(eval_boundary1.EvalTextError):
+            eval_boundary1.evaluate_boundary1_eval_text(
+                records,
+                angryscan_bin=Path("/fake/angryscan"),
+                packs_dir=Path("/fake/packs"),
+                require_engine="vectorscan",
+                _client_factory=_make_factory(engine_diag=diag_erf_missing, bal_hgu=0),
+            )
+
+        # 8) F2/F17: Fails when hybrid_gave_up_count is missing/invalid with engine_diagnostics present
+        s_missing_hgu = eval_boundary1.parse_eval_text_summary_line(
+            json.dumps(
+                {
+                    "type": "summary",
+                    "ru_maxrss_kib": 102400,
+                    "docs": 1,
+                    "engine_diagnostics": {
+                        **self._sample_engine_diagnostics(),
+                        "warnings": ["loaded /home/secretuser/lib.so and /tmp/x.bin"],
+                    },
+                }
+            )
+        )
+        self.assertFalse(s_missing_hgu.hybrid_gave_up_count_present)
+        self.assertNotIn("/home/secretuser", json.dumps(s_missing_hgu.engine_diagnostics))
+        self.assertNotIn("/tmp/x.bin", json.dumps(s_missing_hgu.engine_diagnostics))
+        with self.assertRaises(eval_boundary1.EvalTextError):
+            eval_boundary1._validate_required_engine_eval_text(
+                {"balanced": s_missing_hgu.engine_diagnostics, "high_recall": s_missing_hgu.engine_diagnostics},
+                {"balanced": None, "high_recall": None},
+                require_engine="vectorscan",
+            )
+
     def test_compare_boundary1_parity_and_finding_tuples_and_cli_gate(self) -> None:
         def _make_report(
             *,
