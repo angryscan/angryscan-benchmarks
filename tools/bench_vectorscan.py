@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterator, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_ANGRYSCAN_ROOT = REPO_ROOT.parent / "angryscan"
@@ -60,6 +60,7 @@ HOST_PATH_KEYS: frozenset[str] = frozenset(
         "pubkeys",
         "plugin_dirs",
         "plugin_pubkeys",
+        "clean_source",
     }
 )
 HOST_PATH_RE = re.compile(
@@ -96,6 +97,31 @@ _CLEAN_MODES: tuple[str, ...] = (
     "warm cache",
     "compaction phase",
     "replay cycle",
+)
+
+_CLEAN_LOG_LINES: tuple[str, ...] = (
+    "level=INFO component=scheduler status=200 latency_ms=14.2 bytes=4096 action=compact_segment",
+    "level=DEBUG component=cache_layer status=204 latency_ms=2.7 hits=812 misses=19 action=evict_lru",
+    "level=WARN component=archive_reader status=304 latency_ms=38.5 retries=1 action=verify_checksum",
+    "level=INFO component=query_planner status=200 latency_ms=9.4 rows=256 action=emit_plan",
+    "level=INFO component=metric_collector status=202 latency_ms=5.1 batches=12 action=flush_buffer",
+    "level=DEBUG component=network_fabric status=200 latency_ms=11.8 frames=64 action=drain_queue",
+)
+
+_CLEAN_CONFIG_LINES: tuple[str, ...] = (
+    "storage.compaction.max_segments = 64",
+    "pipeline.stripe_bytes = 262144",
+    "scheduler.drain_timeout_ms = 500",
+    "telemetry.histogram_buckets = [5, 10, 25, 50, 100]",
+    "cache.l1_capacity_kib = 512",
+    "archive.checksum_mode = \"crc32c\"",
+)
+
+_CLEAN_CODE_LINES: tuple[str, ...] = (
+    "fn compact_window(frames: &[usize], limit: usize) -> usize { frames.iter().take(limit).sum() }",
+    "def merge_histograms(left: list[int], right: list[int]) -> list[int]: return [a + b for a, b in zip(left, right)]",
+    "SELECT bucket_id, count(*) AS total_rows FROM metric_rollups WHERE status_code = 200 GROUP BY bucket_id;",
+    "pub struct RingBuffer<const N: usize> { head: usize, tail: usize, len: usize }",
 )
 
 
@@ -154,17 +180,91 @@ def sanitize_vectorscan_payload(obj: Any) -> Any:
     return obj
 
 
-def generate_clean_32mib_payload(dest: Path, *, target_bytes: int = DEFAULT_CLEAN_BYTES) -> int:
-    """Deterministically generate clean non-PII UTF-8/ASCII prose of exactly `target_bytes` bytes."""
-    if not _is_exact_int(target_bytes) or target_bytes < 0:
-        raise ValueError(f"target_bytes must be a non-negative integer, got {target_bytes!r}")
+def _truncate_utf8_and_pad(buf: bytes, limit: int) -> bytes:
+    """Truncate valid UTF-8 `buf` to <= `limit` bytes on a UTF-8 char boundary, then ASCII-pad to `limit`."""
+    if limit <= 0:
+        return b""
+    end = min(limit, len(buf))
+    if end < len(buf) and (buf[end] & 0xC0) == 0x80:
+        while end > 0 and (buf[end - 1] & 0xC0) == 0x80:
+            end -= 1
+        if end > 0:
+            end -= 1
+    prefix = buf[:end]
+    pad_len = limit - len(prefix)
+    if pad_len == 0:
+        return prefix
+    return prefix + (b" " * (pad_len - 1)) + b"\n"
 
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if target_bytes == 0:
-        dest.write_bytes(b"")
-        return 0
 
-    # Build a deterministic ~64 KiB cycle of varied neutral ASCII paragraphs.
+def _has_usable_clean_source(path: Path) -> bool:
+    if path.is_dir():
+        return any(path.glob("*.jsonl"))
+    return path.is_file()
+
+
+def _resolve_jsonl_files(src: Path, *, label: str) -> list[Path] | None:
+    """Resolve `src` into a sorted list of `*.jsonl` files, or `None` for a plain non-JSONL file."""
+    if not src.exists():
+        raise FileNotFoundError(f"{label} path not found: {src}")
+    if src.is_dir():
+        jsonl_files = sorted(src.glob("*.jsonl"))
+        if not jsonl_files:
+            raise FileNotFoundError(f"No *.jsonl files found in {src}")
+        return jsonl_files
+    if src.is_file() and src.suffix.lower() == ".jsonl":
+        return [src]
+    if src.is_file():
+        return None
+    raise FileNotFoundError(f"Unsupported {label.lower()} path: {src}")
+
+
+def _iter_jsonl_doc_texts(jsonl_files: Sequence[Path]) -> Iterator[str]:
+    """Yield extracted document text strings from JSONL files in order."""
+    for jf in jsonl_files:
+        with jf.open("r", encoding="utf-8") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                if not isinstance(rec, dict):
+                    continue
+                doc_text = _extract_jsonl_doc_text(rec)
+                if doc_text is not None:
+                    yield doc_text
+
+
+def _load_clean_source_cycle(src: Path, max_bytes: int) -> bytes:
+    """Load up to `max_bytes` of valid UTF-8 text from a file or directory of `*.jsonl`."""
+    jsonl_files = _resolve_jsonl_files(src, label="Clean source")
+    chunks: list[bytes] = []
+    total = 0
+    if jsonl_files is None:
+        with src.open("r", encoding="utf-8", newline="") as fh:
+            while total < max_bytes:
+                text_chunk = fh.read(65536)
+                if not text_chunk:
+                    break
+                encoded = text_chunk.encode("utf-8")
+                chunks.append(encoded)
+                total += len(encoded)
+        data = b"".join(chunks)
+        if data and not data.endswith(b"\n") and total < max_bytes:
+            data += b"\n"
+        return data
+
+    for doc_text in _iter_jsonl_doc_texts(jsonl_files):
+        encoded = (doc_text + "\n").encode("utf-8")
+        chunks.append(encoded)
+        total += len(encoded)
+        if total >= max_bytes:
+            return b"".join(chunks)
+    return b"".join(chunks)
+
+
+def _build_fallback_clean_cycle(target_bytes: int) -> bytes:
+    """Build a deterministic ~64 KiB cycle of varied clean non-PII prose, logs, config, and code."""
     parts: list[str] = []
     block_size = 0
     idx = 0
@@ -173,22 +273,57 @@ def generate_clean_32mib_payload(dest: Path, *, target_bytes: int = DEFAULT_CLEA
         para = _CLEAN_PARAGRAPHS[idx % len(_CLEAN_PARAGRAPHS)]
         topic = _CLEAN_TOPICS[(idx // len(_CLEAN_PARAGRAPHS) + idx) % len(_CLEAN_TOPICS)]
         mode = _CLEAN_MODES[(idx // 3 + idx) % len(_CLEAN_MODES)]
-        line = f"[{topic} / {mode}] {para}\n"
-        parts.append(line)
-        block_size += len(line)
+        log_line = _CLEAN_LOG_LINES[idx % len(_CLEAN_LOG_LINES)]
+        cfg_line = _CLEAN_CONFIG_LINES[idx % len(_CLEAN_CONFIG_LINES)]
+        code_line = _CLEAN_CODE_LINES[idx % len(_CLEAN_CODE_LINES)]
+        chunk = (
+            f"[{topic} / {mode} / rev={idx % 17 + 1}.{idx % 9}] {para}\n"
+            f"{log_line}\n"
+            f"{cfg_line}\n"
+            f"{code_line}\n"
+        )
+        parts.append(chunk)
+        block_size += len(chunk.encode("utf-8"))
         idx += 1
+    return "".join(parts).encode("utf-8")
 
-    cycle_bytes = "".join(parts).encode("ascii")
+
+def generate_clean_32mib_payload(
+    dest: Path,
+    *,
+    target_bytes: int = DEFAULT_CLEAN_BYTES,
+    source_dir: Path | None = None,
+) -> int:
+    """Deterministically generate a clean non-PII UTF-8 payload of exactly `target_bytes` bytes."""
+    if not _is_exact_int(target_bytes) or target_bytes < 0:
+        raise ValueError(f"target_bytes must be a non-negative integer, got {target_bytes!r}")
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if target_bytes == 0:
+        dest.write_bytes(b"")
+        return 0
+
+    cycle_bytes = b""
+    if source_dir is not None:
+        src = Path(source_dir)
+        cycle_bytes = _load_clean_source_cycle(src, target_bytes)
+        if not cycle_bytes:
+            raise ValueError(f"Clean source produced no text: {src}")
+    else:
+        default_source = REPO_ROOT / "negative_noise"
+        if _has_usable_clean_source(default_source):
+            cycle_bytes = _load_clean_source_cycle(default_source, target_bytes)
+
+    if not cycle_bytes:
+        cycle_bytes = _build_fallback_clean_cycle(target_bytes)
+
     remaining = target_bytes
     with dest.open("wb") as fh:
         while remaining >= len(cycle_bytes):
             fh.write(cycle_bytes)
             remaining -= len(cycle_bytes)
         if remaining > 0:
-            tail = cycle_bytes[:remaining]
-            if remaining >= 1 and tail[-1:] != b"\n":
-                tail = tail[:-1] + b"\n"
-            fh.write(tail)
+            fh.write(_truncate_utf8_and_pad(cycle_bytes, remaining))
 
     written = dest.stat().st_size
     if written != target_bytes:
@@ -214,38 +349,19 @@ def _extract_jsonl_doc_text(rec: dict[str, Any]) -> str | None:
 
 def materialize_corpus_payload(src: Path, dest: Path) -> int:
     """Materialize a JSONL file, directory of JSONL files, or raw file into a flat text payload."""
-    if not src.exists():
-        raise FileNotFoundError(f"Corpus path not found: {src}")
+    jsonl_files = _resolve_jsonl_files(src, label="Corpus")
 
     dest.parent.mkdir(parents=True, exist_ok=True)
 
-    if src.is_dir():
-        jsonl_files = sorted(src.glob("*.jsonl"))
-        if not jsonl_files:
-            raise FileNotFoundError(f"No *.jsonl files found in {src}")
-    elif src.is_file() and src.suffix.lower() == ".jsonl":
-        jsonl_files = [src]
-    elif src.is_file():
+    if jsonl_files is None:
         if src.resolve() != dest.resolve():
             shutil.copyfile(src, dest)
         return dest.stat().st_size
-    else:
-        raise FileNotFoundError(f"Unsupported corpus path: {src}")
 
     with dest.open("w", encoding="utf-8") as out_fh:
-        for jf in jsonl_files:
-            with jf.open("r", encoding="utf-8") as fh:
-                for raw_line in fh:
-                    line = raw_line.strip()
-                    if not line:
-                        continue
-                    rec = json.loads(line)
-                    if not isinstance(rec, dict):
-                        continue
-                    doc_text = _extract_jsonl_doc_text(rec)
-                    if doc_text is not None:
-                        out_fh.write(doc_text)
-                        out_fh.write("\n")
+        for doc_text in _iter_jsonl_doc_texts(jsonl_files):
+            out_fh.write(doc_text)
+            out_fh.write("\n")
 
     return dest.stat().st_size
 
@@ -575,6 +691,7 @@ def run_vectorscan_benchmarks(
     corpora: dict[str, Path] | None = None,
     include_clean_32mib: bool = True,
     clean_bytes: int = DEFAULT_CLEAN_BYTES,
+    clean_source: Path | None = None,
     threads_list: Sequence[int] = DEFAULT_THREADS,
     iterations: int = DEFAULT_ITERATIONS,
     stripe_bytes: int = DEFAULT_STRIPE_BYTES,
@@ -609,7 +726,11 @@ def run_vectorscan_benchmarks(
         payload_paths: dict[str, Path] = {}
         if include_clean_32mib:
             clean_file = tmp_path / "clean_32mib.txt"
-            generate_clean_32mib_payload(clean_file, target_bytes=clean_bytes)
+            generate_clean_32mib_payload(
+                clean_file,
+                target_bytes=clean_bytes,
+                source_dir=clean_source,
+            )
             payload_paths["clean_32mib"] = clean_file
 
         for idx, (corpus_name, src_path) in enumerate(sorted((corpora or {}).items())):
@@ -793,19 +914,25 @@ def build_parser() -> argparse.ArgumentParser:
         dest="include_clean_32mib",
         action="store_true",
         default=True,
-        help="Include deterministic synthetic clean_32mib payload (default: enabled).",
+        help="Include deterministic clean_32mib payload tiled from --clean-source, repo negative_noise/, or built-in fallback (default: enabled).",
     )
     parser.add_argument(
         "--no-clean-32mib",
         dest="include_clean_32mib",
         action="store_false",
-        help="Disable synthetic clean_32mib payload.",
+        help="Disable clean_32mib payload.",
     )
     parser.add_argument(
         "--clean-bytes",
         type=int,
         default=DEFAULT_CLEAN_BYTES,
-        help=f"Size in bytes of synthetic clean_32mib payload (default: {DEFAULT_CLEAN_BYTES}).",
+        help=f"Size in bytes of clean_32mib payload (default: {DEFAULT_CLEAN_BYTES}).",
+    )
+    parser.add_argument(
+        "--clean-source",
+        type=Path,
+        default=None,
+        help="Optional file or directory of *.jsonl to tile for clean_32mib payload (default: repo negative_noise/ if present).",
     )
     parser.add_argument(
         "--threads",
@@ -860,6 +987,7 @@ def main(argv: list[str] | None = None) -> int:
             corpora=corpora,
             include_clean_32mib=args.include_clean_32mib,
             clean_bytes=args.clean_bytes,
+            clean_source=args.clean_source,
             threads_list=args.threads,
             iterations=args.iterations,
             stripe_bytes=args.stripe_bytes,

@@ -98,11 +98,188 @@ class BenchVectorscanTests(unittest.TestCase):
             self.assertEqual(b1, b2)
             text = b1.decode("utf-8")
             self.assertNotIn("@", text)
-            self.assertFalse(any(ch.isdigit() for ch in text))
+
+            # Verify default branch actually tiles repo negative_noise/ rather than falling back
+            first_noise_file = bench_vectorscan.REPO_ROOT / "negative_noise" / "01_prose_ru.jsonl"
+            with first_noise_file.open("r", encoding="utf-8") as fh:
+                first_noise_text = json.loads(fh.readline())["text"]
+            self.assertTrue(text.startswith(first_noise_text[:64]))
 
             p0 = Path(tmp) / "zero.txt"
             self.assertEqual(bench_vectorscan.generate_clean_32mib_payload(p0, target_bytes=0), 0)
             self.assertEqual(p0.read_bytes(), b"")
+
+            # Fallback generator when REPO_ROOT has no negative_noise/
+            empty_root = Path(tmp) / "isolated_repo"
+            empty_root.mkdir()
+            pf1 = Path(tmp) / "fallback1.txt"
+            pf2 = Path(tmp) / "fallback2.txt"
+            with mock.patch.object(bench_vectorscan, "REPO_ROOT", empty_root):
+                sf1 = bench_vectorscan.generate_clean_32mib_payload(pf1, target_bytes=16 * 1024)
+                sf2 = bench_vectorscan.generate_clean_32mib_payload(pf2, target_bytes=16 * 1024)
+            self.assertEqual(sf1, 16 * 1024)
+            self.assertEqual(sf2, 16 * 1024)
+            fb1 = pf1.read_bytes()
+            self.assertEqual(fb1, pf2.read_bytes())
+            self.assertNotEqual(b1, fb1)
+            ftext = fb1.decode("utf-8")
+            self.assertNotIn("@", ftext)
+            self.assertIn("status=", ftext)
+            self.assertIn("SELECT ", ftext)
+
+    def test_generate_clean_32mib_payload_source_dir_utf8_boundaries_and_tiling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_dir = root / "multibyte_corpus"
+            src_dir.mkdir()
+            ru_text = "Привет мир — проверка UTF-8 границы"
+            cjk_text = "日本語テストデータ🚀表形式"
+            (src_dir / "01_ru.jsonl").write_text(
+                json.dumps({"id": "ru1", "text": ru_text}, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            (src_dir / "02_cjk.jsonl").write_text(
+                json.dumps({"id": "cjk1", "text": cjk_text}, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            combined_bytes = f"{ru_text}\n{cjk_text}\n".encode("utf-8")
+            rocket_pos = combined_bytes.index("🚀".encode("utf-8"))
+
+            # Sweep sizes that cut mid-character for 2-byte, 3-byte, and 4-byte UTF-8 as well as multi-cycle tiling
+            sweep_sizes = (
+                0,
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+                9,
+                10,
+                11,
+                13,
+                17,
+                63,
+                64,
+                65,
+                rocket_pos,
+                rocket_pos + 1,
+                rocket_pos + 2,
+                rocket_pos + 3,
+                rocket_pos + 4,
+                257,
+                4096,
+            )
+            for target_bytes in sweep_sizes:
+                out1 = root / f"tiled_{target_bytes}_a.txt"
+                out2 = root / f"tiled_{target_bytes}_b.txt"
+                n1 = bench_vectorscan.generate_clean_32mib_payload(
+                    out1, target_bytes=target_bytes, source_dir=src_dir
+                )
+                n2 = bench_vectorscan.generate_clean_32mib_payload(
+                    out2, target_bytes=target_bytes, source_dir=src_dir
+                )
+                self.assertEqual(n1, target_bytes)
+                self.assertEqual(n2, target_bytes)
+                b1 = out1.read_bytes()
+                b2 = out2.read_bytes()
+                self.assertEqual(len(b1), target_bytes)
+                self.assertEqual(b1, b2)
+                decoded = b1.decode("utf-8")
+                if target_bytes >= 257:
+                    self.assertIn("Привет", decoded)
+                    self.assertIn("日本語", decoded)
+
+            # Single raw text file with CJK (no trailing newline) tiled across multiple cycles
+            raw_cjk = root / "cjk_only.txt"
+            raw_cjk.write_text("漢字仮名交じり文", encoding="utf-8")
+            for target_bytes in (1, 2, 3, 4, 5, 26, 27, 28, 100):
+                out_raw = root / f"raw_{target_bytes}.txt"
+                n = bench_vectorscan.generate_clean_32mib_payload(
+                    out_raw, target_bytes=target_bytes, source_dir=raw_cjk
+                )
+                self.assertEqual(n, target_bytes)
+                raw_bytes = out_raw.read_bytes()
+                self.assertEqual(len(raw_bytes), target_bytes)
+                raw_bytes.decode("utf-8")
+
+    def test_clean_source_path_never_leaks_into_report_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            secret_dir = root / "secret_clean_source_host_dir"
+            secret_dir.mkdir()
+            (secret_dir / "clean.jsonl").write_text(
+                json.dumps({"id": "c1", "text": "чистый текст без ПДн 日本語 200 OK"}, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+
+            seen_payload_snippets: list[str] = []
+
+            def _mock_runner(cmd: list[str]) -> dict[str, Any]:
+                input_file = Path(cmd[cmd.index("--input") + 1])
+                if input_file.exists():
+                    seen_payload_snippets.append(input_file.read_text(encoding="utf-8")[:64])
+                is_rust = "--no-engines" in cmd
+                return _make_pack_bench_json(
+                    threads=int(cmd[cmd.index("--threads") + 1]),
+                    throughput_mib_s=10.0 if is_rust else 35.0,
+                    vectorscan_active=not is_rust,
+                )
+
+            report = bench_vectorscan.run_vectorscan_benchmarks(
+                angryscan_bin=Path("/home/secretuser/bin/angryscan"),
+                packs=[Path("/home/secretuser/packs/ads.pii.ru.adspack")],
+                include_clean_32mib=True,
+                clean_bytes=512,
+                clean_source=secret_dir,
+                threads_list=(1,),
+                iterations=5,
+                _cli_runner=_mock_runner,
+            )
+            self.assertTrue(any("чистый текст" in s for s in seen_payload_snippets))
+
+            serialized = json.dumps(report, ensure_ascii=False)
+            self.assertNotIn("secret_clean_source_host_dir", serialized)
+            self.assertNotIn(str(secret_dir), serialized)
+            self.assertNotIn("clean_source", serialized)
+            self.assertNotIn(
+                "clean_source",
+                bench_vectorscan.sanitize_vectorscan_payload({"clean_source": str(secret_dir)}),
+            )
+
+            # Also verify CLI `--clean-source` passes through to generator without leaking into stdout JSON
+            seen_payload_snippets.clear()
+            stdout_buf = io.StringIO()
+            with mock.patch.object(bench_vectorscan, "_default_cli_runner", side_effect=_mock_runner):
+                with mock.patch.object(
+                    bench_vectorscan, "_resolve_pack_args", return_value=[Path("/fake/p.adspack")]
+                ):
+                    with mock.patch("sys.stdout", stdout_buf):
+                        rc = bench_vectorscan.main(
+                            [
+                                "--packs",
+                                "/fake/p.adspack",
+                                "--include-clean-32mib",
+                                "--clean-bytes",
+                                "512",
+                                "--clean-source",
+                                str(secret_dir),
+                                "--threads",
+                                "1",
+                                "--iterations",
+                                "5",
+                                "--format",
+                                "json",
+                            ]
+                        )
+            self.assertEqual(rc, 0)
+            self.assertTrue(any("чистый текст" in s for s in seen_payload_snippets))
+            cli_out = stdout_buf.getvalue()
+            self.assertNotIn("secret_clean_source_host_dir", cli_out)
+            self.assertNotIn(str(secret_dir), cli_out)
+            self.assertNotIn("clean_source", cli_out)
 
     def test_materialize_corpus_payload_jsonl_fields_dir_and_raw_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
