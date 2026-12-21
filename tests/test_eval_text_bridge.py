@@ -1498,5 +1498,466 @@ class BuildBaselineReportM3bTests(unittest.TestCase):
         self.assertIsNone(tel_bool["max_concurrent_inferences"])
 
 
+class EnginePluginsAndParityGateTests(unittest.TestCase):
+    @staticmethod
+    def _sample_engine_diagnostics(
+        *,
+        backend_id: str = "vectorscan",
+        fallback_rule_count: int = 0,
+        compact_fallback_active: bool = False,
+        include_backend: bool = True,
+    ) -> dict[str, Any]:
+        backends: list[dict[str, Any]] = []
+        if include_backend:
+            backends.append(
+                {
+                    "backend_id": backend_id,
+                    "database_bytes": 1234567,
+                    "scratch_bytes": 65536,
+                    "claimed_rule_count": 63,
+                    "som_rule_count": 39,
+                    "end_only_rule_count": 24,
+                    "fallback_rule_count": fallback_rule_count,
+                    "compact_fallback_active": compact_fallback_active,
+                }
+            )
+        return {
+            "rust_tier": "Empty" if include_backend else "Hybrid",
+            "dense_dfa_status": "Empty",
+            "regex_lane_rule_count": 0,
+            "anchor_lane_rule_count": 12,
+            "token_lane_rule_count": 18,
+            "active_backends": backends,
+            "total_rules": 103,
+            "user_regex_diagnostics": [],
+            "estimated_rust_fallback_rules": fallback_rule_count,
+            "warnings": [],
+        }
+
+    def test_eval_text_client_no_engines_and_engine_only_mode(self) -> None:
+        # 1) Engine-only mode: --no-analyzers WITH --plugin-dir/--plugin-pubkey (no_engines=False)
+        client_engine_only = eval_boundary1.EvalTextClient(
+            angryscan_bin=Path("/fake/angryscan"),
+            packs_dir=Path("/fake/packs"),
+            no_analyzers=True,
+            no_engines=False,
+            plugin_dirs=[Path("/fake/vectorscan")],
+            plugin_pubkeys=["/fake/vectorscan.pub"],
+            _proc_override=_FakeEvalTextProcess(lambda p: {}),
+        )
+        self.assertIn("--no-analyzers", client_engine_only.cmd)
+        self.assertNotIn("--no-engines", client_engine_only.cmd)
+        self.assertIn("--plugin-dir", client_engine_only.cmd)
+        self.assertIn("/fake/vectorscan", client_engine_only.cmd)
+        self.assertIn("--plugin-pubkey", client_engine_only.cmd)
+
+        # 2) Pure-Rust with analyzers: --no-engines WITH --plugin-dir (no_analyzers=False)
+        client_no_engines = eval_boundary1.EvalTextClient(
+            angryscan_bin=Path("/fake/angryscan"),
+            packs_dir=Path("/fake/packs"),
+            no_analyzers=False,
+            no_engines=True,
+            plugin_dirs=[Path("/fake/ner")],
+            plugin_pubkeys=["/fake/ner.pub"],
+            _proc_override=_FakeEvalTextProcess(lambda p: {}),
+        )
+        self.assertNotIn("--no-analyzers", client_no_engines.cmd)
+        self.assertIn("--no-engines", client_no_engines.cmd)
+        self.assertIn("--plugin-dir", client_no_engines.cmd)
+
+        # 3) Both disabled: --no-analyzers AND --no-engines suppresses all plugin flags
+        client_both_off = eval_boundary1.EvalTextClient(
+            angryscan_bin=Path("/fake/angryscan"),
+            packs_dir=Path("/fake/packs"),
+            no_analyzers=True,
+            no_engines=True,
+            plugin_dirs=[Path("/fake/vectorscan")],
+            plugin_pubkeys=["/fake/vectorscan.pub"],
+            plugin_configs=['ads-engine-vectorscan={"mode":"fast"}'],
+            _proc_override=_FakeEvalTextProcess(lambda p: {}),
+        )
+        self.assertIn("--no-analyzers", client_both_off.cmd)
+        self.assertIn("--no-engines", client_both_off.cmd)
+        self.assertNotIn("--plugin-dir", client_both_off.cmd)
+        self.assertNotIn("--plugin-pubkey", client_both_off.cmd)
+        self.assertNotIn("--plugin-config", client_both_off.cmd)
+
+        # 4) Backwards compatibility: no_analyzers=True without plugin_dirs
+        client_legacy = eval_boundary1.EvalTextClient(
+            angryscan_bin=Path("/fake/angryscan"),
+            packs_dir=Path("/fake/packs"),
+            no_analyzers=True,
+            _proc_override=_FakeEvalTextProcess(lambda p: {}),
+        )
+        self.assertIn("--no-analyzers", client_legacy.cmd)
+        self.assertNotIn("--no-engines", client_legacy.cmd)
+        self.assertNotIn("--plugin-dir", client_legacy.cmd)
+
+    def test_parse_eval_text_summary_engine_diagnostics_and_backwards_compat(self) -> None:
+        # Legacy summary without engine fields
+        s_legacy = eval_boundary1.parse_eval_text_summary_line(
+            json.dumps({"type": "summary", "ru_maxrss_kib": 102400, "docs": 12})
+        )
+        self.assertEqual(s_legacy.hybrid_gave_up_count, 0)
+        self.assertIsNone(s_legacy.engine_diagnostics)
+
+        # New summary with hybrid_gave_up_count and engine_diagnostics
+        diag = self._sample_engine_diagnostics()
+        s_new = eval_boundary1.parse_eval_text_summary_line(
+            json.dumps(
+                {
+                    "type": "summary",
+                    "ru_maxrss_kib": 123456,
+                    "docs": 500,
+                    "hybrid_gave_up_count": 3,
+                    "engine_diagnostics": diag,
+                }
+            )
+        )
+        self.assertEqual(s_new.hybrid_gave_up_count, 3)
+        self.assertEqual(s_new.engine_diagnostics, diag)
+
+    def test_require_engine_passes_and_fails_on_violations(self) -> None:
+        records = [
+            {
+                "doc_id": "d1",
+                "source_id": "nerel",
+                "source_group_id": "g1",
+                "provenance_tier": "tier_a",
+                "eval_only": False,
+                "split": "dev",
+                "medium": "text",
+                "text": "ИНН 7707083893",
+                "schema_scope": [],
+                "schema_scope_mode": "open",
+                "spans": [],
+            }
+        ]
+
+        def _make_factory(
+            *,
+            engine_diag: dict[str, Any] | None,
+            bal_hgu: int = 0,
+            hr_hgu: int = 0,
+        ) -> Any:
+            def _factory(**kwargs: Any) -> eval_boundary1.EvalTextClient:
+                prof = kwargs["profile"]
+
+                class _EngineFakeProc(_FakeEvalTextProcess):
+                    def _on_stdin_close(self) -> None:
+                        if not self._closed_stdin:
+                            self._closed_stdin = True
+                            payload: dict[str, Any] = {
+                                "type": "summary",
+                                "ru_maxrss_kib": 102400,
+                                "docs": self._docs,
+                                "hybrid_gave_up_count": bal_hgu if prof == "balanced" else hr_hgu,
+                            }
+                            if engine_diag is not None:
+                                payload["engine_diagnostics"] = engine_diag
+                            self._responses.append(json.dumps(payload) + "\n")
+
+                def _handler(payload: dict[str, Any]) -> dict[str, Any]:
+                    empty = {"findings": [], "candidates": None}
+                    return {
+                        "doc_id": payload["doc_id"],
+                        "scan_ns": 1_000_000,
+                        "chunk_fallback": False,
+                        "resource_limit": False,
+                        "balanced": empty if prof in ("balanced", "both") else None,
+                        "high_recall": empty if prof in ("high_recall", "both") else None,
+                        "plugin_faults": [],
+                    }
+
+                return eval_boundary1.EvalTextClient(
+                    angryscan_bin=kwargs["angryscan_bin"],
+                    packs_dir=kwargs["packs_dir"],
+                    profile=prof,
+                    no_analyzers=kwargs["no_analyzers"],
+                    no_engines=kwargs["no_engines"],
+                    plugin_dirs=kwargs["plugin_dirs"],
+                    plugin_pubkeys=kwargs["plugin_pubkeys"],
+                    _proc_override=_EngineFakeProc(_handler),
+                )
+
+            return _factory
+
+        # 1) Passes when vectorscan is active with 0 fallbacks, compact_fallback_active=False, balanced hgu=0
+        rep = eval_boundary1.evaluate_boundary1_eval_text(
+            records,
+            angryscan_bin=Path("/fake/angryscan"),
+            packs_dir=Path("/fake/packs"),
+            plugin_dirs=[Path("/fake/vectorscan")],
+            no_analyzers=True,
+            no_engines=False,
+            require_engine="vectorscan",
+            _client_factory=_make_factory(engine_diag=self._sample_engine_diagnostics(), bal_hgu=0, hr_hgu=0),
+        )
+        tel = rep["telemetry"]
+        self.assertFalse(tel["no_engines"])
+        self.assertTrue(tel["engines_enabled"])
+        self.assertFalse(tel["plugins_enabled"])
+        self.assertEqual(tel["hybrid_gave_up_count"], 0)
+        self.assertEqual(tel["hybrid_gave_up_count_by_profile"], {"balanced": 0, "high_recall": 0})
+        self.assertEqual(tel["active_engine_backends"], ["vectorscan"])
+        self.assertIsNotNone(tel["engine_diagnostics"])
+        text_out = eval_boundary1.format_text_report(rep)
+        self.assertIn("hybrid_gave_up_count=0", text_out)
+        self.assertIn("active_engine_backends=['vectorscan']", text_out)
+
+        # 2) Fails when backend is missing
+        with self.assertRaises(eval_boundary1.EvalTextError):
+            eval_boundary1.evaluate_boundary1_eval_text(
+                records,
+                angryscan_bin=Path("/fake/angryscan"),
+                packs_dir=Path("/fake/packs"),
+                require_engine="vectorscan",
+                _client_factory=_make_factory(engine_diag=self._sample_engine_diagnostics(include_backend=False)),
+            )
+
+        # 3) Fails when fallback_rule_count > 0
+        with self.assertRaises(eval_boundary1.EvalTextError):
+            eval_boundary1.evaluate_boundary1_eval_text(
+                records,
+                angryscan_bin=Path("/fake/angryscan"),
+                packs_dir=Path("/fake/packs"),
+                require_engine="vectorscan",
+                _client_factory=_make_factory(engine_diag=self._sample_engine_diagnostics(fallback_rule_count=2)),
+            )
+
+        # 4) Fails when compact_fallback_active is True
+        with self.assertRaises(eval_boundary1.EvalTextError):
+            eval_boundary1.evaluate_boundary1_eval_text(
+                records,
+                angryscan_bin=Path("/fake/angryscan"),
+                packs_dir=Path("/fake/packs"),
+                require_engine="vectorscan",
+                _client_factory=_make_factory(engine_diag=self._sample_engine_diagnostics(compact_fallback_active=True)),
+            )
+
+        # 5) Fails when balanced hybrid_gave_up_count > 0
+        with self.assertRaises(eval_boundary1.EvalTextError):
+            eval_boundary1.evaluate_boundary1_eval_text(
+                records,
+                angryscan_bin=Path("/fake/angryscan"),
+                packs_dir=Path("/fake/packs"),
+                require_engine="vectorscan",
+                _client_factory=_make_factory(engine_diag=self._sample_engine_diagnostics(), bal_hgu=1),
+            )
+
+        # 6) F2/F17: Fails when second matched vectorscan backend has fallback_rule_count > 0
+        diag_multi = self._sample_engine_diagnostics()
+        diag_multi["active_backends"].append(
+            {
+                "backend_id": "vectorscan",
+                "database_bytes": 100,
+                "scratch_bytes": 100,
+                "claimed_rule_count": 1,
+                "som_rule_count": 1,
+                "end_only_rule_count": 0,
+                "fallback_rule_count": 1,
+                "compact_fallback_active": False,
+            }
+        )
+        with self.assertRaises(eval_boundary1.EvalTextError):
+            eval_boundary1.evaluate_boundary1_eval_text(
+                records,
+                angryscan_bin=Path("/fake/angryscan"),
+                packs_dir=Path("/fake/packs"),
+                require_engine="vectorscan",
+                _client_factory=_make_factory(engine_diag=diag_multi, bal_hgu=0),
+            )
+
+        # 7) F2/F17: Fails when estimated_rust_fallback_rules != 0 or missing
+        diag_erf = self._sample_engine_diagnostics()
+        diag_erf["estimated_rust_fallback_rules"] = 2
+        with self.assertRaises(eval_boundary1.EvalTextError):
+            eval_boundary1.evaluate_boundary1_eval_text(
+                records,
+                angryscan_bin=Path("/fake/angryscan"),
+                packs_dir=Path("/fake/packs"),
+                require_engine="vectorscan",
+                _client_factory=_make_factory(engine_diag=diag_erf, bal_hgu=0),
+            )
+        diag_erf_missing = self._sample_engine_diagnostics()
+        diag_erf_missing.pop("estimated_rust_fallback_rules", None)
+        with self.assertRaises(eval_boundary1.EvalTextError):
+            eval_boundary1.evaluate_boundary1_eval_text(
+                records,
+                angryscan_bin=Path("/fake/angryscan"),
+                packs_dir=Path("/fake/packs"),
+                require_engine="vectorscan",
+                _client_factory=_make_factory(engine_diag=diag_erf_missing, bal_hgu=0),
+            )
+
+        # 8) F2/F17: Fails when hybrid_gave_up_count is missing/invalid with engine_diagnostics present
+        s_missing_hgu = eval_boundary1.parse_eval_text_summary_line(
+            json.dumps(
+                {
+                    "type": "summary",
+                    "ru_maxrss_kib": 102400,
+                    "docs": 1,
+                    "engine_diagnostics": {
+                        **self._sample_engine_diagnostics(),
+                        "warnings": ["loaded /home/secretuser/lib.so and /tmp/x.bin"],
+                    },
+                }
+            )
+        )
+        self.assertFalse(s_missing_hgu.hybrid_gave_up_count_present)
+        self.assertNotIn("/home/secretuser", json.dumps(s_missing_hgu.engine_diagnostics))
+        self.assertNotIn("/tmp/x.bin", json.dumps(s_missing_hgu.engine_diagnostics))
+        with self.assertRaises(eval_boundary1.EvalTextError):
+            eval_boundary1._validate_required_engine_eval_text(
+                {"balanced": s_missing_hgu.engine_diagnostics, "high_recall": s_missing_hgu.engine_diagnostics},
+                {"balanced": None, "high_recall": None},
+                require_engine="vectorscan",
+            )
+
+    def test_compare_boundary1_parity_and_finding_tuples_and_cli_gate(self) -> None:
+        def _make_report(
+            *,
+            bal_tp: int = 10,
+            bal_fp: int = 1,
+            extra_det: bool = False,
+        ) -> dict[str, Any]:
+            per_det: dict[str, Any] = {
+                "ru.inn.10": {
+                    "balanced": {"exact": {"tp": bal_tp, "fp": bal_fp, "fn": 0}},
+                    "high_recall": {"exact": {"tp": 10, "fp": 2, "fn": 0}},
+                }
+            }
+            if extra_det:
+                per_det["pii.email"] = {
+                    "balanced": {"exact": {"tp": 1, "fp": 0, "fn": 0}},
+                    "high_recall": {"exact": {"tp": 1, "fp": 0, "fn": 0}},
+                }
+            return {
+                "headline": {
+                    "profiles": {
+                        "balanced": {
+                            "exact": {
+                                "micro": {"tp": bal_tp, "fp": bal_fp, "fn": 0, "precision": 0.9091, "recall": 1.0, "f1": 0.9524},
+                                "macro_all": {"f1": 0.9524},
+                                "macro_supported": {"f1": 0.9524},
+                            },
+                            "overlap": {
+                                "micro": {"tp": bal_tp, "fp": bal_fp, "fn": 0, "precision": 0.9091, "recall": 1.0, "f1": 0.9524},
+                            },
+                            "noise": {"fp_per_mib": 1.5, "fp_per_1000_docs": 10.0, "clean_doc_fp_rate": 0.05},
+                        },
+                        "high_recall": {
+                            "exact": {
+                                "micro": {"tp": 10, "fp": 2, "fn": 0, "precision": 0.8333, "recall": 1.0, "f1": 0.9091},
+                                "macro_all": {"f1": 0.9091},
+                                "macro_supported": {"f1": 0.9091},
+                            },
+                            "overlap": {
+                                "micro": {"tp": 10, "fp": 2, "fn": 0, "precision": 0.8333, "recall": 1.0, "f1": 0.9091},
+                            },
+                            "noise": {"fp_per_mib": 3.0, "fp_per_1000_docs": 20.0, "clean_doc_fp_rate": 0.1},
+                        },
+                    },
+                    "per_detector": per_det,
+                },
+                "diagnostics": {},
+            }
+
+        ref = _make_report()
+        same = _make_report()
+        res_ok = eval_boundary1.compare_boundary1_parity(ref, same)
+        self.assertTrue(res_ok["passed"])
+        self.assertEqual(res_ok["diff_count"], 0)
+        self.assertEqual(res_ok["diffs"], [])
+
+        diff_rep = _make_report(bal_tp=9, extra_det=True)
+        res_bad = eval_boundary1.compare_boundary1_parity(ref, diff_rep)
+        self.assertFalse(res_bad["passed"])
+        self.assertGreater(res_bad["diff_count"], 0)
+        metrics_changed = {d["metric"] for d in res_bad["diffs"]}
+        self.assertIn("exact.micro.tp", metrics_changed)
+        self.assertIn("exact.per_detector.ru.inn.10.tp", metrics_changed)
+        self.assertIn("exact.per_detector.pii.email.tp", metrics_changed)
+
+        # Finding tuple parity (sorted, sanitized, handles field_index=None vs int)
+        f1 = eval_boundary1.ScanFinding("ru.inn.10", 1, None, 0, 10, 9500, 3, 0, 2)
+        f2 = eval_boundary1.ScanFinding("pii.email", 2, 0, 12, 25, 9200, 2, 1, 1)
+        f2_diff_span = eval_boundary1.ScanFinding("pii.email", 2, 0, 12, 26, 9200, 2, 1, 1)
+        self.assertEqual(eval_boundary1.compare_finding_tuples([f1, f2], [f2, f1]), [])
+        t_diffs = eval_boundary1.compare_finding_tuples([f1, f2], [f1, f2_diff_span])
+        self.assertEqual(len(t_diffs), 2)
+        self.assertEqual({d["kind"] for d in t_diffs}, {"only_in_reference", "only_in_candidate"})
+
+        # CLI --check-parity-against: success (rc=0) and mismatch (rc=1 + diagnostics.parity_check)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            inp = tmp_p / "input.jsonl"
+            inp.write_text(
+                json.dumps(
+                    {
+                        "doc_id": "d1",
+                        "source_id": "nerel",
+                        "source_group_id": "g1",
+                        "provenance_tier": "tier_a",
+                        "eval_only": False,
+                        "split": "dev",
+                        "medium": "text",
+                        "text": "hello",
+                        "schema_scope": [],
+                        "schema_scope_mode": "open",
+                        "spans": [],
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            ref_path = tmp_p / "ref.json"
+            ref_path.write_text(json.dumps(ref), encoding="utf-8")
+            out_ok = tmp_p / "out_ok.json"
+            out_bad = tmp_p / "out_bad.json"
+
+            with mock.patch.object(eval_boundary1, "evaluate_boundary1_eval_text", return_value=_make_report()):
+                with mock.patch.object(eval_boundary1, "resolve_pack_files", return_value=[]):
+                    rc_ok = eval_boundary1.main(
+                        [
+                            "--input",
+                            str(inp),
+                            "--no-engines",
+                            "--check-parity-against",
+                            str(ref_path),
+                            "--report",
+                            str(out_ok),
+                            "--format",
+                            "json",
+                        ]
+                    )
+            self.assertEqual(rc_ok, 0)
+            saved_ok = json.loads(out_ok.read_text(encoding="utf-8"))
+            self.assertTrue(saved_ok["diagnostics"]["parity_check"]["passed"])
+
+            stderr_buf = io.StringIO()
+            with mock.patch.object(eval_boundary1, "evaluate_boundary1_eval_text", return_value=_make_report(bal_tp=8)):
+                with mock.patch.object(eval_boundary1, "resolve_pack_files", return_value=[]):
+                    with mock.patch.object(sys, "stderr", stderr_buf):
+                        rc_bad = eval_boundary1.main(
+                            [
+                                "--input",
+                                str(inp),
+                                "--no-engines",
+                                "--check-parity-against",
+                                str(ref_path),
+                                "--report",
+                                str(out_bad),
+                                "--format",
+                                "json",
+                            ]
+                        )
+            self.assertEqual(rc_bad, 1)
+            self.assertIn("parity check failed", stderr_buf.getvalue())
+            saved_bad = json.loads(out_bad.read_text(encoding="utf-8"))
+            self.assertFalse(saved_bad["diagnostics"]["parity_check"]["passed"])
+            self.assertGreater(saved_bad["diagnostics"]["parity_check"]["diff_count"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

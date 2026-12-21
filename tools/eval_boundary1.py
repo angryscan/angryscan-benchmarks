@@ -11,7 +11,7 @@ import math
 import subprocess
 import sys
 import tempfile
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
@@ -39,6 +39,7 @@ from _metrics import (  # noqa: E402
     span_iou,
     wilson_ci,
 )
+from bench_vectorscan import sanitize_vectorscan_payload  # noqa: E402
 from build_baseline_report import parse_plugin_config_entry  # noqa: E402
 
 # ---------------------------------------------------------------------------
@@ -1201,6 +1202,9 @@ class EvalTextSummary:
     ru_maxrss_kib: int
     peak_rss_mib: float
     docs: int
+    hybrid_gave_up_count: int = 0
+    engine_diagnostics: dict[str, Any] | None = None
+    hybrid_gave_up_count_present: bool | None = None
 
 
 def _parse_eval_text_profile(obj: Any) -> EvalTextProfileResult | None:
@@ -1249,10 +1253,20 @@ def parse_eval_text_summary_line(raw_line: str) -> EvalTextSummary:
     if not isinstance(obj, dict) or obj.get("type") != "summary":
         raise EvalTextError(f"Expected eval-text summary record, got: {raw_line[:200]!r}")
     rss_kib = int(obj.get("ru_maxrss_kib", 0))
+    raw_hgu = obj.get("hybrid_gave_up_count")
+    hgu_present = isinstance(raw_hgu, int) and not isinstance(raw_hgu, bool)
+    hybrid_gave_up_count = int(raw_hgu) if hgu_present else 0
+    raw_ed = obj.get("engine_diagnostics")
+    engine_diagnostics = (
+        sanitize_vectorscan_payload(raw_ed) if isinstance(raw_ed, dict) else None
+    )
     return EvalTextSummary(
         ru_maxrss_kib=rss_kib,
         peak_rss_mib=round(normalize_ru_maxrss_to_mib(rss_kib, unit="kib"), 4),
         docs=int(obj.get("docs", 0)),
+        hybrid_gave_up_count=hybrid_gave_up_count,
+        engine_diagnostics=engine_diagnostics,
+        hybrid_gave_up_count_present=hgu_present,
     )
 
 
@@ -1319,6 +1333,7 @@ class EvalTextClient:
         profile: str = "balanced",
         scores: bool = False,
         no_analyzers: bool = False,
+        no_engines: bool = False,
         plugin_dirs: Sequence[Path] = (),
         plugin_pubkeys: Sequence[str | Path] = (),
         plugin_configs: Sequence[str] = (),
@@ -1341,7 +1356,9 @@ class EvalTextClient:
             cmd.append("--scores")
         if no_analyzers:
             cmd.append("--no-analyzers")
-        else:
+        if no_engines:
+            cmd.append("--no-engines")
+        if not (no_analyzers and no_engines):
             for pdir in plugin_dirs:
                 cmd.extend(["--plugin-dir", str(pdir)])
             for ppk in plugin_pubkeys:
@@ -3124,6 +3141,210 @@ def _record_to_eval_text_input(rec: dict[str, Any], idx: int) -> tuple[str, str,
     raise ValueError(f"Unsupported medium {medium!r} in doc {doc_id!r}")
 
 
+def _validate_required_engine_eval_text(
+    engine_diagnostics_by_profile: dict[str, dict[str, Any] | None],
+    hybrid_gave_up_by_profile: dict[str, int | None],
+    *,
+    require_engine: str,
+) -> None:
+    """Verify `--require-engine <backend_id>` across executed profiles."""
+    for prof_name in ("balanced", "high_recall"):
+        ed = engine_diagnostics_by_profile.get(prof_name)
+        if not isinstance(ed, dict):
+            raise EvalTextError(
+                f"--require-engine {require_engine!r} failed for profile {prof_name!r}: "
+                "missing engine_diagnostics in eval-text summary"
+            )
+        raw_backends = ed.get("active_backends")
+        active_backends = [b for b in raw_backends if isinstance(b, dict)] if isinstance(raw_backends, list) else []
+        matched_backends = [b for b in active_backends if b.get("backend_id") == require_engine]
+        if not matched_backends:
+            found_ids = [b.get("backend_id") for b in active_backends]
+            raise EvalTextError(
+                f"--require-engine {require_engine!r} failed for profile {prof_name!r}: "
+                f"backend not active (active_backends={found_ids})"
+            )
+        for matched in matched_backends:
+            if matched.get("compact_fallback_active") is not False:
+                raise EvalTextError(
+                    f"--require-engine {require_engine!r} failed for profile {prof_name!r}: "
+                    f"compact_fallback_active={matched.get('compact_fallback_active')!r}"
+                )
+            frc = matched.get("fallback_rule_count")
+            if not isinstance(frc, int) or isinstance(frc, bool) or frc != 0:
+                raise EvalTextError(
+                    f"--require-engine {require_engine!r} failed for profile {prof_name!r}: "
+                    f"fallback_rule_count={frc!r} (expected 0)"
+                )
+        erf = ed.get("estimated_rust_fallback_rules")
+        if not isinstance(erf, int) or isinstance(erf, bool) or erf != 0:
+            raise EvalTextError(
+                f"--require-engine {require_engine!r} failed for profile {prof_name!r}: "
+                f"estimated_rust_fallback_rules={erf!r} (expected 0)"
+            )
+        if prof_name == "balanced":
+            hgu = hybrid_gave_up_by_profile.get("balanced")
+            if not isinstance(hgu, int) or isinstance(hgu, bool) or hgu != 0:
+                raise EvalTextError(
+                    f"--require-engine {require_engine!r} failed for profile 'balanced': "
+                    f"hybrid_gave_up_count={hgu!r} (expected 0)"
+                )
+
+
+def _extract_profile_exact_per_detector(
+    report: dict[str, Any],
+    prof_name: str,
+) -> dict[str, dict[str, Any]]:
+    headline = report.get("headline")
+    if not isinstance(headline, dict):
+        return {}
+    profiles = headline.get("profiles")
+    if isinstance(profiles, dict):
+        prof = profiles.get(prof_name)
+        if isinstance(prof, dict):
+            exact = prof.get("exact")
+            if isinstance(exact, dict) and isinstance(exact.get("per_detector"), dict):
+                return {
+                    str(k): v
+                    for k, v in exact["per_detector"].items()
+                    if isinstance(v, dict)
+                }
+    top_pd = headline.get("per_detector")
+    if isinstance(top_pd, dict):
+        out: dict[str, dict[str, Any]] = {}
+        for det_key, det_val in top_pd.items():
+            if not isinstance(det_val, dict):
+                continue
+            prof_val = det_val.get(prof_name)
+            if isinstance(prof_val, dict) and isinstance(prof_val.get("exact"), dict):
+                out[str(det_key)] = prof_val["exact"]
+        return out
+    return {}
+
+
+def compare_boundary1_parity(
+    reference_report: dict[str, Any],
+    candidate_report: dict[str, Any],
+) -> dict[str, Any]:
+    """Compare two Boundary 1 reports for strict zero-diff parity (sanitized, no raw PII)."""
+    diffs: list[dict[str, Any]] = []
+
+    ref_profiles = ((reference_report.get("headline") or {}).get("profiles") or {})
+    cand_profiles = ((candidate_report.get("headline") or {}).get("profiles") or {})
+
+    def _check(prof_name: str, metric: str, ref_val: Any, cand_val: Any) -> None:
+        if ref_val != cand_val:
+            diffs.append(
+                {
+                    "profile": prof_name,
+                    "metric": metric,
+                    "reference": ref_val,
+                    "candidate": cand_val,
+                }
+            )
+
+    for prof_name in ("balanced", "high_recall"):
+        ref_prof = ref_profiles.get(prof_name) if isinstance(ref_profiles, dict) else None
+        cand_prof = cand_profiles.get(prof_name) if isinstance(cand_profiles, dict) else None
+        if not isinstance(ref_prof, dict) or not isinstance(cand_prof, dict):
+            _check(prof_name, "profile_present", isinstance(ref_prof, dict), isinstance(cand_prof, dict))
+            continue
+
+        for slice_name in ("exact", "overlap"):
+            ref_micro = (ref_prof.get(slice_name) or {}).get("micro") or {}
+            cand_micro = (cand_prof.get(slice_name) or {}).get("micro") or {}
+            for field in ("tp", "fp", "fn", "precision", "recall", "f1"):
+                _check(prof_name, f"{slice_name}.micro.{field}", ref_micro.get(field), cand_micro.get(field))
+
+        ref_exact = ref_prof.get("exact") or {}
+        cand_exact = cand_prof.get("exact") or {}
+        _check(
+            prof_name,
+            "exact.macro_all.f1",
+            (ref_exact.get("macro_all") or {}).get("f1"),
+            (cand_exact.get("macro_all") or {}).get("f1"),
+        )
+        _check(
+            prof_name,
+            "exact.macro_supported.f1",
+            (ref_exact.get("macro_supported") or {}).get("f1"),
+            (cand_exact.get("macro_supported") or {}).get("f1"),
+        )
+
+        ref_noise = ref_prof.get("noise") or {}
+        cand_noise = cand_prof.get("noise") or {}
+        for field in ("fp_per_mib", "fp_per_1000_docs", "clean_doc_fp_rate"):
+            _check(prof_name, f"noise.{field}", ref_noise.get(field), cand_noise.get(field))
+
+        ref_pd = _extract_profile_exact_per_detector(reference_report, prof_name)
+        cand_pd = _extract_profile_exact_per_detector(candidate_report, prof_name)
+        for det_key in sorted(set(ref_pd.keys()) | set(cand_pd.keys())):
+            r_det = ref_pd.get(det_key)
+            c_det = cand_pd.get(det_key)
+            for field in ("tp", "fp", "fn"):
+                _check(
+                    prof_name,
+                    f"exact.per_detector.{det_key}.{field}",
+                    r_det.get(field) if isinstance(r_det, dict) else None,
+                    c_det.get(field) if isinstance(c_det, dict) else None,
+                )
+
+    return {
+        "passed": len(diffs) == 0,
+        "diff_count": len(diffs),
+        "diffs": diffs,
+    }
+
+
+def _finding_tuple_sort_key(
+    t: tuple[str, int | None, int, int, int, int],
+) -> tuple[str, int, int, int, int, int, int]:
+    return (t[0], 0 if t[1] is None else 1, -1 if t[1] is None else t[1], t[2], t[3], t[4], t[5])
+
+
+def compare_finding_tuples(
+    ref_findings: Sequence[ScanFinding],
+    cand_findings: Sequence[ScanFinding],
+) -> list[dict[str, Any]]:
+    """Compare sorted finding tuples `(detector_key, field_index, start, end, confidence_bp, flags)` without raw PII."""
+    ref_tuples = sorted(
+        ((f.detector_key, f.field_index, f.start, f.end, f.confidence_bp, f.flags) for f in ref_findings),
+        key=_finding_tuple_sort_key,
+    )
+    cand_tuples = sorted(
+        ((f.detector_key, f.field_index, f.start, f.end, f.confidence_bp, f.flags) for f in cand_findings),
+        key=_finding_tuple_sort_key,
+    )
+    if ref_tuples == cand_tuples:
+        return []
+
+    ref_counts = Counter(ref_tuples)
+    cand_counts = Counter(cand_tuples)
+    diffs: list[dict[str, Any]] = []
+    for t in sorted(set(ref_counts) | set(cand_counts), key=_finding_tuple_sort_key):
+        rc = ref_counts[t]
+        cc = cand_counts[t]
+        if rc != cc:
+            diffs.append(
+                {
+                    "detector_key": t[0],
+                    "field_index": t[1],
+                    "start": t[2],
+                    "end": t[3],
+                    "confidence_bp": t[4],
+                    "flags": t[5],
+                    "ref_count": rc,
+                    "cand_count": cc,
+                    "kind": (
+                        "only_in_reference"
+                        if cc == 0
+                        else ("only_in_candidate" if rc == 0 else "count_mismatch")
+                    ),
+                }
+            )
+    return diffs
+
+
 def evaluate_boundary1_eval_text(
     records: Sequence[dict[str, Any]],
     *,
@@ -3135,6 +3356,8 @@ def evaluate_boundary1_eval_text(
     plugin_pubkeys: Sequence[str | Path] = (),
     plugin_configs: Sequence[str] = (),
     no_analyzers: bool = False,
+    no_engines: bool = False,
+    require_engine: str | None = None,
     separate_profile_processes: bool = True,
     baseline_rss_mib: float | None = None,
     max_scratch_bytes: int = DEFAULT_SCRATCH_MAX_BYTES,
@@ -3187,6 +3410,16 @@ def evaluate_boundary1_eval_text(
     resource_limit_doc_indices: set[int] = set()
     scan_ns_by_profile: dict[str, int] = {"balanced": 0, "high_recall": 0}
     peak_rss_by_profile: dict[str, float | None] = {"balanced": None, "high_recall": None}
+    hybrid_gave_up_by_profile: dict[str, int] = {"balanced": 0, "high_recall": 0}
+    engine_diagnostics_by_profile: dict[str, dict[str, Any] | None] = {
+        "balanced": None,
+        "high_recall": None,
+    }
+    hybrid_gave_up_for_gate: dict[str, int | None] = {
+        "balanced": None,
+        "high_recall": None,
+    }
+    total_hybrid_gave_up = 0
     total_scan_ns = 0
 
     if separate_profile_processes:
@@ -3198,6 +3431,7 @@ def evaluate_boundary1_eval_text(
                 profile=prof_name,
                 scores=want_scores,
                 no_analyzers=no_analyzers,
+                no_engines=no_engines,
                 plugin_dirs=plugin_dirs,
                 plugin_pubkeys=plugin_pubkeys,
                 plugin_configs=plugin_configs,
@@ -3221,9 +3455,22 @@ def evaluate_boundary1_eval_text(
                     per_doc_non_surviving[idx][prof_name] = non_surviving
                 summary = client.close()
                 peak_rss_by_profile[prof_name] = summary.peak_rss_mib
+                hybrid_gave_up_by_profile[prof_name] = int(summary.hybrid_gave_up_count)
+                sanitized_ed = (
+                    sanitize_vectorscan_payload(summary.engine_diagnostics)
+                    if isinstance(summary.engine_diagnostics, dict)
+                    else None
+                )
+                engine_diagnostics_by_profile[prof_name] = sanitized_ed
+                hybrid_gave_up_for_gate[prof_name] = (
+                    None
+                    if (sanitized_ed is not None and summary.hybrid_gave_up_count_present is False)
+                    else int(summary.hybrid_gave_up_count)
+                )
             except Exception:
                 client.terminate()
                 raise
+        total_hybrid_gave_up = sum(hybrid_gave_up_by_profile.values())
     else:
         client = client_ctor(
             angryscan_bin=angryscan_bin,
@@ -3232,6 +3479,7 @@ def evaluate_boundary1_eval_text(
             profile="both",
             scores=want_scores,
             no_analyzers=no_analyzers,
+            no_engines=no_engines,
             plugin_dirs=plugin_dirs,
             plugin_pubkeys=plugin_pubkeys,
             plugin_configs=plugin_configs,
@@ -3255,9 +3503,50 @@ def evaluate_boundary1_eval_text(
             summary = client.close()
             peak_rss_by_profile["balanced"] = summary.peak_rss_mib
             peak_rss_by_profile["high_recall"] = summary.peak_rss_mib
+            hybrid_gave_up_by_profile["balanced"] = int(summary.hybrid_gave_up_count)
+            hybrid_gave_up_by_profile["high_recall"] = int(summary.hybrid_gave_up_count)
+            sanitized_ed = (
+                sanitize_vectorscan_payload(summary.engine_diagnostics)
+                if isinstance(summary.engine_diagnostics, dict)
+                else None
+            )
+            engine_diagnostics_by_profile["balanced"] = sanitized_ed
+            engine_diagnostics_by_profile["high_recall"] = sanitized_ed
+            hgu_gate_val = (
+                None
+                if (sanitized_ed is not None and summary.hybrid_gave_up_count_present is False)
+                else int(summary.hybrid_gave_up_count)
+            )
+            hybrid_gave_up_for_gate["balanced"] = hgu_gate_val
+            hybrid_gave_up_for_gate["high_recall"] = hgu_gate_val
+            total_hybrid_gave_up = int(summary.hybrid_gave_up_count)
         except Exception:
             client.terminate()
             raise
+
+    if require_engine:
+        _validate_required_engine_eval_text(
+            engine_diagnostics_by_profile,
+            hybrid_gave_up_for_gate,
+            require_engine=require_engine,
+        )
+
+    primary_engine_diagnostics = (
+        engine_diagnostics_by_profile["balanced"]
+        if engine_diagnostics_by_profile["balanced"] is not None
+        else engine_diagnostics_by_profile["high_recall"]
+    )
+    active_backend_ids: set[str] = set()
+    for ed in engine_diagnostics_by_profile.values():
+        if isinstance(ed, dict):
+            raw_backends = ed.get("active_backends")
+            if isinstance(raw_backends, list):
+                for item in raw_backends:
+                    if isinstance(item, dict):
+                        bid = item.get("backend_id")
+                        if isinstance(bid, str) and bid:
+                            active_backend_ids.add(bid)
+    sorted_backend_ids = sorted(active_backend_ids)
 
     rss_vals = [v for v in peak_rss_by_profile.values() if v is not None]
     peak_rss_mib = round(max(rss_vals), 4) if rss_vals else None
@@ -3275,7 +3564,9 @@ def evaluate_boundary1_eval_text(
         "backend": "eval_text",
         "separate_profile_processes": bool(separate_profile_processes),
         "no_analyzers": bool(no_analyzers),
+        "no_engines": bool(no_engines),
         "plugins_enabled": bool(plugin_dirs) and not no_analyzers,
+        "engines_enabled": bool(plugin_dirs) and not no_engines,
         "plugin_configs": list(plugin_configs),
         "peak_rss_mib": peak_rss_mib,
         "peak_rss_mib_by_profile": peak_rss_by_profile,
@@ -3288,6 +3579,11 @@ def evaluate_boundary1_eval_text(
         "throughput_by_profile": throughput_by_profile,
         "plugin_faults": [merged_faults[k] for k in sorted(merged_faults)],
         "resource_limit_docs": len(resource_limit_doc_indices),
+        "hybrid_gave_up_count": int(total_hybrid_gave_up),
+        "hybrid_gave_up_count_by_profile": hybrid_gave_up_by_profile,
+        "engine_diagnostics": primary_engine_diagnostics,
+        "engine_diagnostics_by_profile": engine_diagnostics_by_profile,
+        "active_engine_backends": sorted_backend_ids,
     }
 
     return _finalize_boundary1_report(
@@ -3360,12 +3656,18 @@ def format_text_report(report: dict[str, Any]) -> str:
     )
     tel = report.get("telemetry")
     if isinstance(tel, dict):
+        extra_parts: list[str] = []
+        if "hybrid_gave_up_count" in tel:
+            extra_parts.append(f"hybrid_gave_up_count={tel.get('hybrid_gave_up_count')}")
+        if "active_engine_backends" in tel:
+            extra_parts.append(f"active_engine_backends={tel.get('active_engine_backends')}")
+        extra_suffix = f", {', '.join(extra_parts)}" if extra_parts else ""
         lines.append(
             f"Telemetry ({tel.get('backend')}): peak_rss_mib={tel.get('peak_rss_mib')}, "
             f"delta_ml_rss_mib={tel.get('delta_ml_rss_mib')}, "
             f"throughput_mib_per_s={tel.get('throughput_mib_per_s')}, "
             f"docs_per_s={tel.get('docs_per_s')}, "
-            f"plugin_faults={len(tel.get('plugin_faults') or [])}"
+            f"plugin_faults={len(tel.get('plugin_faults') or [])}{extra_suffix}"
         )
     return "\n".join(lines)
 
@@ -3438,7 +3740,24 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-analyzers",
         action="store_true",
-        help="Run via `angryscan eval-text --no-analyzers` without loading plugins (parity gate & baseline RSS).",
+        help="Run via `angryscan eval-text --no-analyzers` without loading analyzer plugins (parity gate & baseline RSS).",
+    )
+    parser.add_argument(
+        "--no-engines",
+        action="store_true",
+        help="Run via `angryscan eval-text --no-engines` forcing pure-Rust regex engine.",
+    )
+    parser.add_argument(
+        "--require-engine",
+        type=str,
+        default=None,
+        help="Fail unless engine backend `<backend_id>` is active with compact_fallback_active=false, fallback_rule_count=0, and balanced hybrid_gave_up_count=0.",
+    )
+    parser.add_argument(
+        "--check-parity-against",
+        type=Path,
+        default=None,
+        help="Path to reference Boundary 1 JSON report; enforces strict zero-diff parity and exits with code 1 on mismatch.",
     )
     proc_mode_group = parser.add_mutually_exclusive_group()
     proc_mode_group.add_argument(
@@ -3577,6 +3896,8 @@ def main(argv: list[str] | None = None) -> int:
         use_eval_text = bool(
             args.plugin_dir
             or args.no_analyzers
+            or args.no_engines
+            or args.require_engine is not None
             or args.plugin_config
             or args.eval_text_bin is not None
             or args.separate_profile_processes
@@ -3597,6 +3918,8 @@ def main(argv: list[str] | None = None) -> int:
                 plugin_pubkeys=args.plugin_pubkey,
                 plugin_configs=args.plugin_config,
                 no_analyzers=args.no_analyzers,
+                no_engines=args.no_engines,
+                require_engine=args.require_engine,
                 separate_profile_processes=sep_procs,
                 baseline_rss_mib=args.baseline_rss_mib,
                 max_scratch_bytes=args.max_scratch_bytes,
@@ -3627,6 +3950,16 @@ def main(argv: list[str] | None = None) -> int:
                     max_diagnostic_items=args.max_diagnostic_items,
                     scores_out_path=args.scores,
                 )
+
+        parity_failed = False
+        if args.check_parity_against is not None:
+            ref_report = json.loads(args.check_parity_against.read_text(encoding="utf-8"))
+            if not isinstance(ref_report, dict):
+                raise ValueError(f"Expected JSON object in reference report: {args.check_parity_against}")
+            parity_result = compare_boundary1_parity(ref_report, report)
+            report.setdefault("diagnostics", {})["parity_check"] = parity_result
+            if not parity_result["passed"]:
+                parity_failed = True
     except PrivacyPolicyError as exc:
         print(f"privacy error: {exc}", file=sys.stderr)
         return 2
@@ -3637,6 +3970,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.report is not None:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    if parity_failed:
+        pc = report["diagnostics"]["parity_check"]
+        print(
+            f"parity check failed: {pc['diff_count']} difference(s) against {args.check_parity_against}",
+            file=sys.stderr,
+        )
+        return 1
 
     if args.format == "json":
         print(json.dumps(report, ensure_ascii=False, indent=2))

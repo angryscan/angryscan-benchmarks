@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any
@@ -14,15 +15,10 @@ if str(REPO_ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "tools"))
 
 from _metrics import DEFAULT_ANGRYSCAN_ROOT, DEFAULT_REGISTRY_PATH, _git_sha, collect_provenance_metadata  # noqa: E402
-
-_FORBIDDEN_RAW_PII_KEYS: frozenset[str] = frozenset(
-    {
-        "misses",
-        "raw_value",
-        "masked_preview",
-        "source_uri",
-        "matched_value",
-    }
+from bench_vectorscan import (  # noqa: E402
+    FORBIDDEN_RAW_PII_KEYS as _FORBIDDEN_RAW_PII_KEYS,
+    evaluate_bench_gates as _evaluate_vectorscan_bench_gates,
+    sanitize_vectorscan_payload as _sanitize_vectorscan_payload,
 )
 
 _B2_TIERS_ORDERED: tuple[str, ...] = ("builtin", "official_plugins", "future_plugin_ocr", "future_plugin")
@@ -32,6 +28,7 @@ _PLUGIN_RUN_SUFFIXES: tuple[str, ...] = (
     "_plugins",
     "_ner_boost",
     "_ner_standalone",
+    "_vectorscan",
 )
 _M3B_MAX_DELTA_RSS_MIB: float = 400.0
 _M3A_TIER_SHIFT_NOTES: tuple[str, ...] = (
@@ -75,6 +72,16 @@ def _sanitize_boundary1_report(rep: dict[str, Any]) -> dict[str, Any]:
                 sec = dict(sec)
                 sec["items"] = []
                 diag[key] = sec
+    tel = cleaned.get("telemetry")
+    if isinstance(tel, dict):
+        tel = dict(tel)
+        if isinstance(tel.get("engine_diagnostics"), dict):
+            tel["engine_diagnostics"] = _sanitize_vectorscan_payload(tel["engine_diagnostics"])
+        if isinstance(tel.get("engine_diagnostics_by_profile"), dict):
+            tel["engine_diagnostics_by_profile"] = _sanitize_vectorscan_payload(
+                tel["engine_diagnostics_by_profile"]
+            )
+        cleaned["telemetry"] = tel
     return cleaned
 
 
@@ -99,6 +106,16 @@ def _sanitize_boundary2_report(rep: dict[str, Any], *, allow_disabled_reveal: bo
     cleaned_diag = dict(cleaned.get("diagnostics") or {})
     cleaned_diag["attempted_only"] = _sanitize_value(attempted_only)
     cleaned_diag["reveal_check"] = _sanitize_value(reveal_check)
+    if isinstance(cleaned_diag.get("engine_telemetry"), dict):
+        cleaned_diag["engine_telemetry"] = _sanitize_vectorscan_payload(cleaned_diag["engine_telemetry"])
+    if isinstance(cleaned_diag.get("scan_summaries"), dict):
+        clean_ss = dict(cleaned_diag["scan_summaries"])
+        for prof_k, ss_val in clean_ss.items():
+            if isinstance(ss_val, dict) and isinstance(ss_val.get("engine_diagnostics"), dict):
+                ss_copy = dict(ss_val)
+                ss_copy["engine_diagnostics"] = _sanitize_vectorscan_payload(ss_copy["engine_diagnostics"])
+                clean_ss[prof_k] = ss_copy
+        cleaned_diag["scan_summaries"] = clean_ss
     cleaned["diagnostics"] = cleaned_diag
     return cleaned
 
@@ -444,6 +461,357 @@ def _is_exact_zero(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and float(val) == 0.0
 
 
+def _is_exact_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _parse_parity_entry(
+    raw: dict[str, Any],
+    *,
+    default_contour: str,
+    default_profile: str,
+) -> dict[str, Any]:
+    contour = str(raw.get("contour") or raw.get("corpus") or raw.get("name") or default_contour)
+    profile = str(raw.get("profile") or raw.get("mode") or default_profile)
+    raw_diff = raw.get("diff_count")
+    valid_diff = _is_exact_int(raw_diff) and int(raw_diff) >= 0
+    diff_count: int | None = int(raw_diff) if valid_diff else None
+    passed = raw.get("passed") is True and valid_diff and diff_count == 0
+    return {
+        "contour": contour,
+        "profile": profile,
+        "passed": passed,
+        "diff_count": diff_count,
+    }
+
+
+def _normalize_parity_checks(
+    parity_gate: dict[str, Any] | None,
+    b1_out: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Normalize parity gate entries from explicit parity_gate JSON and Boundary 1 diagnostics."""
+    checks: list[dict[str, Any]] = []
+    by_key: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def _add(entry: dict[str, Any]) -> None:
+        key = (entry["contour"], entry["profile"])
+        existing = by_key.get(key)
+        if existing is not None:
+            existing["passed"] = bool(existing["passed"]) and bool(entry["passed"])
+            if _is_exact_int(existing["diff_count"]) and _is_exact_int(entry["diff_count"]):
+                existing["diff_count"] = int(existing["diff_count"]) + int(entry["diff_count"])
+                if existing["diff_count"] != 0:
+                    existing["passed"] = False
+            else:
+                existing["diff_count"] = None
+                existing["passed"] = False
+            return
+        by_key[key] = entry
+        checks.append(entry)
+
+    if isinstance(parity_gate, dict):
+        list_items = None
+        for list_key in ("checks", "entries", "results"):
+            cand = parity_gate.get(list_key)
+            if isinstance(cand, list):
+                list_items = cand
+                break
+        if list_items is not None:
+            for idx, item in enumerate(list_items):
+                if not isinstance(item, dict):
+                    _add(
+                        {
+                            "contour": f"check_{idx}",
+                            "profile": "all",
+                            "passed": False,
+                            "diff_count": None,
+                        }
+                    )
+                    continue
+                _add(
+                    _parse_parity_entry(
+                        item,
+                        default_contour=f"check_{idx}",
+                        default_profile="all",
+                    )
+                )
+        elif "passed" in parity_gate:
+            _add(
+                _parse_parity_entry(
+                    parity_gate,
+                    default_contour="parity_gate",
+                    default_profile="balanced+high_recall",
+                )
+            )
+        else:
+            for k, val in sorted(parity_gate.items()):
+                if not isinstance(val, dict) or "passed" not in val:
+                    continue
+                _add(
+                    _parse_parity_entry(
+                        val,
+                        default_contour=str(k),
+                        default_profile="balanced+high_recall",
+                    )
+                )
+
+    for b1_key, rep in sorted(b1_out.items()):
+        pcheck = (rep.get("diagnostics") or {}).get("parity_check")
+        if isinstance(pcheck, dict) and "passed" in pcheck:
+            _add(
+                _parse_parity_entry(
+                    pcheck,
+                    default_contour=f"B1 {b1_key}",
+                    default_profile="balanced+high_recall",
+                )
+            )
+
+    return checks
+
+
+def _and_optional_bools(*vals: Any) -> bool | None:
+    bools = [v for v in vals if isinstance(v, bool)]
+    return all(bools) if bools else None
+
+
+def _b2_suite_expects_vectorscan(suite_key: str, rep: dict[str, Any]) -> bool:
+    if "vectorscan" in suite_key.lower():
+        return True
+    plugins_meta = rep.get("plugins")
+    if isinstance(plugins_meta, dict) and plugins_meta.get("no_engines") is False:
+        bundles = plugins_meta.get("bundles_installed")
+        if isinstance(bundles, list) and any("vectorscan" in str(b).lower() for b in bundles):
+            return True
+    return False
+
+
+def _build_m3b_vectorscan_summary(
+    *,
+    vectorscan_bench: dict[str, Any] | None,
+    parity_gate: dict[str, Any] | None,
+    b1_out: dict[str, dict[str, Any]],
+    b2_out: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Build sanitized `m3b_vectorscan_summary` from pack bench, parity gate, and Boundary 2 reports."""
+    sanitized_bench = _sanitize_vectorscan_payload(vectorscan_bench) if isinstance(vectorscan_bench, dict) else None
+    sanitized_parity = _sanitize_vectorscan_payload(parity_gate) if isinstance(parity_gate, dict) else None
+
+    parity_checks = _normalize_parity_checks(sanitized_parity, b1_out)
+
+    combined_b2_engine_telemetry: dict[str, Any] = {}
+    all_reveal_consistent: list[bool] = []
+    all_unrecognized_zero: list[bool] = []
+    b2_hgu_zero_checks: list[bool] = []
+    b2_vs_no_fallback_checks: list[bool] = []
+
+    for suite_key, rep in sorted(b2_out.items()):
+        diag = rep.get("diagnostics") or {}
+        rev = diag.get("reveal_check") or {}
+        reveal_consistent = rev.get("consistent")
+        if isinstance(reveal_consistent, bool):
+            all_reveal_consistent.append(reveal_consistent)
+
+        loc_profiles = _extract_b2_locator_stats(rep)
+        eng_tel_raw = diag.get("engine_telemetry")
+        eng_tel_profiles = eng_tel_raw if isinstance(eng_tel_raw, dict) else {}
+        expects_vs = _b2_suite_expects_vectorscan(suite_key, rep)
+
+        headline_raw = rep.get("headline")
+        headline_profiles = (
+            headline_raw.get("profiles")
+            if isinstance(headline_raw, dict) and isinstance(headline_raw.get("profiles"), dict)
+            else {}
+        )
+        attempted_profiles = diag.get("attempted_only") if isinstance(diag.get("attempted_only"), dict) else {}
+        expected_vs_profiles: set[str] = {str(k) for k in headline_profiles.keys()} | {
+            str(k) for k in attempted_profiles.keys()
+        }
+
+        suite_profiles: dict[str, Any] = {}
+        for prof in ("balanced", "high_recall"):
+            et = eng_tel_profiles.get(prof) if isinstance(eng_tel_profiles.get(prof), dict) else None
+            lt = loc_profiles.get(prof) if isinstance(loc_profiles.get(prof), dict) else None
+            if et is None and lt is None:
+                if expects_vs and prof in expected_vs_profiles:
+                    b2_vs_no_fallback_checks.append(False)
+                    b2_hgu_zero_checks.append(False)
+                continue
+
+            hgu_val: int | None = None
+            rust_tier: str | None = None
+            active_backends: list[dict[str, Any]] = []
+            if isinstance(et, dict):
+                rt = et.get("rust_tier")
+                if isinstance(rt, str):
+                    rust_tier = rt
+                raw_ab = et.get("active_backends")
+                if isinstance(raw_ab, list):
+                    active_backends = [
+                        _sanitize_vectorscan_payload(b)
+                        for b in raw_ab
+                        if isinstance(b, dict)
+                    ]
+                vs_backends = [b for b in active_backends if b.get("backend_id") == "vectorscan"]
+                raw_hgu = et.get("hybrid_gave_up_count")
+                if _is_exact_int(raw_hgu):
+                    hgu_val = int(raw_hgu)
+                if expects_vs or vs_backends:
+                    if hgu_val is not None:
+                        b2_hgu_zero_checks.append(hgu_val == 0)
+                    else:
+                        b2_hgu_zero_checks.append(False)
+                    if not vs_backends:
+                        b2_vs_no_fallback_checks.append(False)
+                    else:
+                        for b in vs_backends:
+                            frc = b.get("fallback_rule_count")
+                            b2_vs_no_fallback_checks.append(
+                                b.get("compact_fallback_active") is False
+                                and _is_exact_int(frc)
+                                and int(frc) == 0
+                            )
+                    ed_sub = et.get("engine_diagnostics") if isinstance(et.get("engine_diagnostics"), dict) else {}
+                    if "estimated_rust_fallback_rules" in et:
+                        raw_erf = et.get("estimated_rust_fallback_rules")
+                    elif "estimated_rust_fallback_rules" in ed_sub:
+                        raw_erf = ed_sub.get("estimated_rust_fallback_rules")
+                    else:
+                        raw_erf = None
+                    b2_vs_no_fallback_checks.append(_is_exact_int(raw_erf) and int(raw_erf) == 0)
+            elif expects_vs:
+                b2_vs_no_fallback_checks.append(False)
+                b2_hgu_zero_checks.append(False)
+
+            if isinstance(lt, dict):
+                utf8_span_count: int | None = int(lt.get("utf8_span_count") or 0)
+                unrecognized_count: int | None = int(lt.get("unrecognized_count") or 0)
+                all_unrecognized_zero.append(unrecognized_count == 0)
+            else:
+                utf8_span_count = None
+                unrecognized_count = None
+
+            suite_profiles[prof] = {
+                "hybrid_gave_up_count": hgu_val,
+                "rust_tier": rust_tier,
+                "active_backends": active_backends,
+                "reveal_consistent": reveal_consistent,
+                "utf8_span_count": utf8_span_count,
+                "unrecognized_count": unrecognized_count,
+            }
+
+        if expects_vs:
+            for extra_prof in sorted(expected_vs_profiles - {"balanced", "high_recall"}):
+                if not isinstance(eng_tel_profiles.get(extra_prof), dict):
+                    b2_vs_no_fallback_checks.append(False)
+                    b2_hgu_zero_checks.append(False)
+            if not suite_profiles:
+                b2_vs_no_fallback_checks.append(False)
+                b2_hgu_zero_checks.append(False)
+
+        if suite_profiles:
+            combined_b2_engine_telemetry[suite_key] = suite_profiles
+
+    has_bench = isinstance(sanitized_bench, dict)
+    bench_runs = (
+        sanitized_bench.get("runs")
+        if has_bench and isinstance(sanitized_bench.get("runs"), list)
+        else []
+    )
+    reported_bench_gates = (
+        sanitized_bench.get("gates")
+        if has_bench and isinstance(sanitized_bench.get("gates"), dict)
+        else {}
+    )
+    recomputed_bench_gates = _evaluate_vectorscan_bench_gates(bench_runs) if bench_runs else {}
+
+    def _bench_gate(name: str) -> bool | None:
+        return _and_optional_bools(
+            recomputed_bench_gates.get(name),
+            reported_bench_gates.get(name),
+        )
+
+    parity_gate_flags: list[bool] = [
+        bool(item["passed"]) and _is_exact_int(item["diff_count"]) and int(item["diff_count"]) == 0
+        for item in parity_checks
+    ]
+    if isinstance(sanitized_parity, dict) and sanitized_parity.get("all_passed") is False:
+        parity_gate_flags.append(False)
+    bench_findings_parity = _bench_gate("findings_parity_zero_diff")
+    if isinstance(bench_findings_parity, bool):
+        parity_gate_flags.append(bench_findings_parity)
+    parity_zero_diff = all(parity_gate_flags) if parity_gate_flags else None
+
+    vs_active_flags: list[bool] = list(b2_vs_no_fallback_checks)
+    bench_vs_active = _bench_gate("vectorscan_active_no_fallback")
+    if isinstance(bench_vs_active, bool):
+        vs_active_flags.append(bench_vs_active)
+    vectorscan_active_no_fallback = all(vs_active_flags) if vs_active_flags else None
+
+    hgu_flags: list[bool] = list(b2_hgu_zero_checks)
+    bench_hgu = _bench_gate("hybrid_gave_up_zero")
+    if isinstance(bench_hgu, bool):
+        hgu_flags.append(bench_hgu)
+    hybrid_gave_up_zero = all(hgu_flags) if hgu_flags else None
+
+    speedup_clean_and_hosted = _bench_gate("speedup_clean_and_hosted_ge_1_5x")
+    speedup_nerel = _bench_gate("speedup_nerel_ge_1_25x")
+    b2_reveal_gate = all(all_reveal_consistent) if all_reveal_consistent else None
+    b2_unrec_gate = all(all_unrecognized_zero) if all_unrecognized_zero else None
+
+    gate_values = (
+        parity_zero_diff,
+        vectorscan_active_no_fallback,
+        hybrid_gave_up_zero,
+        speedup_clean_and_hosted,
+        speedup_nerel,
+        b2_reveal_gate,
+        b2_unrec_gate,
+    )
+    applicable = [g for g in gate_values if g is not None]
+    all_passed = bool(applicable) and all(applicable)
+    if has_bench and (not bench_runs or reported_bench_gates.get("all_passed") is False):
+        all_passed = False
+
+    gates: dict[str, Any] = {
+        "parity_zero_diff": parity_zero_diff,
+        "vectorscan_active_no_fallback": vectorscan_active_no_fallback,
+        "hybrid_gave_up_zero": hybrid_gave_up_zero,
+        "speedup_clean_and_hosted_ge_1_5x": speedup_clean_and_hosted,
+        "speedup_nerel_ge_1_25x": speedup_nerel,
+        "boundary2_reveal_consistent": b2_reveal_gate,
+        "boundary2_utf8_span_unrecognized_zero": b2_unrec_gate,
+        "all_passed": all_passed,
+    }
+
+    return {
+        "parity_checks": parity_checks,
+        "bench_config": sanitized_bench.get("config") if isinstance(sanitized_bench, dict) else None,
+        "bench_runs": bench_runs,
+        "combined_b2_engine_telemetry": combined_b2_engine_telemetry,
+        "gates": gates,
+    }
+
+
+def _b1_has_ml_ner_signal(rep: dict[str, Any], *, is_vectorscan_schema: bool) -> bool:
+    tel = _extract_b1_telemetry(rep)
+    if not tel.get("plugins_enabled"):
+        return False
+    if not is_vectorscan_schema:
+        return True
+    raw_tel = rep.get("telemetry") if isinstance(rep.get("telemetry"), dict) else {}
+    if raw_tel.get("engines_enabled") is True:
+        raw_cfgs = raw_tel.get("plugin_configs")
+        has_analyzer_cfg = isinstance(raw_cfgs, list) and any(
+            isinstance(item, str) and "analyzer" in item.lower() for item in raw_cfgs
+        )
+        return (
+            tel.get("org_mode") is not None
+            or tel.get("delta_ml_rss_mib") is not None
+            or has_analyzer_cfg
+        )
+    return True
+
+
 def _build_m3b_ner_summary(
     *,
     b1_out: dict[str, dict[str, Any]],
@@ -565,6 +933,8 @@ def build_baseline_report(
     plugin_pubkeys: list[str | Path] | None = None,
     plugin_configs: list[str] | None = None,
     model_info: dict[str, Any] | None = None,
+    vectorscan_bench_path: Path | None = None,
+    parity_gate_path: Path | None = None,
     repo_root: Path = REPO_ROOT,
     angryscan_root: Path = DEFAULT_ANGRYSCAN_ROOT,
     detectors_root: Path | None = None,
@@ -670,9 +1040,10 @@ def build_baseline_report(
             curr_schema_version=schema_version,
         )
 
+    is_vectorscan_schema = str(schema_version).startswith("m3b-vectorscan")
     has_m3b_signals = (
-        str(schema_version).startswith("m3b")
-        or any(_extract_b1_telemetry(rep).get("plugins_enabled") for rep in b1_out.values())
+        (str(schema_version).startswith("m3b") and not is_vectorscan_schema)
+        or any(_b1_has_ml_ner_signal(rep, is_vectorscan_schema=is_vectorscan_schema) for rep in b1_out.values())
         or bool(model_info)
     )
     if has_m3b_signals:
@@ -683,7 +1054,31 @@ def build_baseline_report(
             model_info=model_info,
         )
 
+    if vectorscan_bench_path is not None or parity_gate_path is not None or is_vectorscan_schema:
+        vs_bench_data = _load_json(vectorscan_bench_path) if vectorscan_bench_path is not None else None
+        parity_data = _load_json(parity_gate_path) if parity_gate_path is not None else None
+        baseline["m3b_vectorscan_summary"] = _build_m3b_vectorscan_summary(
+            vectorscan_bench=vs_bench_data,
+            parity_gate=parity_data,
+            b1_out=b1_out,
+            b2_out=b2_out,
+        )
+
     return baseline
+
+
+def _fmt_bytes(val: Any) -> str:
+    if not isinstance(val, int) or isinstance(val, bool):
+        return "n/a"
+    if val >= 1_048_576:
+        return f"{val / 1_048_576.0:.2f} MiB"
+    if val >= 1024:
+        return f"{val / 1024.0:.1f} KiB"
+    return f"{val} B"
+
+
+def _fmt_opt(val: Any) -> str:
+    return "n/a" if val is None else str(val)
 
 
 def _fmt_num(val: Any) -> str:
@@ -885,6 +1280,154 @@ def format_baseline_markdown(baseline: dict[str, Any]) -> str:
                 ]
             )
 
+    vs_sec = baseline.get("m3b_vectorscan_summary")
+    if isinstance(vs_sec, dict):
+        vs_sec_num = 5 if isinstance(m3b_sec, dict) else 4
+        lines.extend(
+            [
+                "",
+                f"## {vs_sec_num}. M3b Vectorscan Engine Parity, Throughput & Memory",
+                "",
+            ]
+        )
+        parity_checks = vs_sec.get("parity_checks") or []
+        if parity_checks:
+            lines.extend(
+                [
+                    "### Parity Gate",
+                    "",
+                    "| Contour / Corpus | Profile / Mode | Parity Passed | Diff Count |",
+                    "|---|---|---|---|",
+                ]
+            )
+            for item in parity_checks:
+                if not isinstance(item, dict):
+                    continue
+                lines.append(
+                    f"| `{item.get('contour', 'n/a')}` | `{item.get('profile', 'n/a')}` "
+                    f"| `{item.get('passed')}` | {_fmt_opt(item.get('diff_count'))} |"
+                )
+
+        bench_runs = vs_sec.get("bench_runs") or []
+        if bench_runs:
+            lines.extend(
+                [
+                    "",
+                    "### Throughput & Memory (`1T` / `4T`)",
+                    "",
+                    "| Corpus | Threads | Pure-Rust MiB/s | Vectorscan MiB/s | Speedup | Rust RSS (MiB) | VS RSS (MiB) | DB / Scratch | Rust Tier (VS) | Fallback Rules | Hybrid Gave Up |",
+                    "|---|---|---|---|---|---|---|---|---|---|---|",
+                ]
+            )
+            for run in bench_runs:
+                if not isinstance(run, dict):
+                    continue
+                rust = run.get("pure_rust") or {}
+                vs = run.get("vectorscan") or {}
+                vs_ed = vs.get("engine_diagnostics") or {}
+                raw_vs_backends = vs_ed.get("active_backends") or []
+                vs_backends = [
+                    b
+                    for b in raw_vs_backends
+                    if isinstance(b, dict) and b.get("backend_id") == "vectorscan"
+                ]
+                if vs_backends:
+                    db_vals = [
+                        int(b["database_bytes"])
+                        for b in vs_backends
+                        if _is_exact_int(b.get("database_bytes"))
+                    ]
+                    sc_vals = [
+                        int(b["scratch_bytes"])
+                        for b in vs_backends
+                        if _is_exact_int(b.get("scratch_bytes"))
+                    ]
+                    db_scratch = (
+                        f"{_fmt_bytes(sum(db_vals) if db_vals else None)} / "
+                        f"{_fmt_bytes(sum(sc_vals) if sc_vals else None)}"
+                    )
+                    frc_vals = [
+                        int(b["fallback_rule_count"])
+                        for b in vs_backends
+                        if _is_exact_int(b.get("fallback_rule_count"))
+                    ]
+                    frc_total: int | None = sum(frc_vals) if frc_vals else None
+                else:
+                    db_scratch = "n/a"
+                    frc_total = None
+                rust_tier = vs_ed.get("rust_tier") or "n/a"
+                erf_raw = vs_ed.get("estimated_rust_fallback_rules")
+                erf_val: int | None = int(erf_raw) if _is_exact_int(erf_raw) else None
+                if frc_total is not None and erf_val is not None:
+                    fallback_rules: int | None = max(frc_total, erf_val)
+                elif frc_total is not None:
+                    fallback_rules = frc_total
+                else:
+                    fallback_rules = erf_val
+                speedup = run.get("speedup_ratio")
+                speedup_str = (
+                    f"{float(speedup):.2f}x"
+                    if isinstance(speedup, (int, float))
+                    and not isinstance(speedup, bool)
+                    and math.isfinite(float(speedup))
+                    else "n/a"
+                )
+                lines.append(
+                    f"| `{run.get('corpus', 'n/a')}` | `{run.get('threads', 'n/a')}T` "
+                    f"| {_fmt_num(rust.get('throughput_mib_s'))} | {_fmt_num(vs.get('throughput_mib_s'))} "
+                    f"| {speedup_str} | {_fmt_num(rust.get('peak_rss_mib'))} | {_fmt_num(vs.get('peak_rss_mib'))} "
+                    f"| {db_scratch} | `{rust_tier}` | {_fmt_opt(fallback_rules)} | {_fmt_opt(vs.get('hybrid_gave_up_count'))} |"
+                )
+
+        b2_eng = vs_sec.get("combined_b2_engine_telemetry") or {}
+        if b2_eng:
+            lines.extend(
+                [
+                    "",
+                    "### Boundary 2 Combined Engine Telemetry",
+                    "",
+                    "| Suite | Profile | Rust Tier | Active Backends | Hybrid Gave Up | `Utf8Span` | Unrecognized | Reveal Consistent |",
+                    "|---|---|---|---|---|---|---|---|",
+                ]
+            )
+            for suite_key, profs in sorted(b2_eng.items()):
+                if not isinstance(profs, dict):
+                    continue
+                for prof in ("balanced", "high_recall"):
+                    p_info = profs.get(prof)
+                    if not isinstance(p_info, dict):
+                        continue
+                    backend_ids = [
+                        str(b.get("backend_id"))
+                        for b in (p_info.get("active_backends") or [])
+                        if isinstance(b, dict) and b.get("backend_id")
+                    ]
+                    backends_str = ", ".join(backend_ids) if backend_ids else "none"
+                    lines.append(
+                        f"| `{suite_key}` | `{prof}` | `{p_info.get('rust_tier') or 'n/a'}` "
+                        f"| `{backends_str}` | {_fmt_opt(p_info.get('hybrid_gave_up_count'))} "
+                        f"| {_fmt_opt(p_info.get('utf8_span_count'))} | {_fmt_opt(p_info.get('unrecognized_count'))} "
+                        f"| {_fmt_opt(p_info.get('reveal_consistent'))} |"
+                    )
+
+        vs_gates = vs_sec.get("gates") or {}
+        if vs_gates:
+            lines.extend(
+                [
+                    "",
+                    "### M3b Vectorscan Verification Gates",
+                    "",
+                    f"- `parity_zero_diff`: `{vs_gates.get('parity_zero_diff')}`",
+                    f"- `vectorscan_active_no_fallback`: `{vs_gates.get('vectorscan_active_no_fallback')}`",
+                    f"- `hybrid_gave_up_zero`: `{vs_gates.get('hybrid_gave_up_zero')}`",
+                    f"- `speedup_clean_and_hosted_ge_1_5x`: `{vs_gates.get('speedup_clean_and_hosted_ge_1_5x')}`",
+                    f"- `speedup_nerel_ge_1_25x`: `{vs_gates.get('speedup_nerel_ge_1_25x')}`",
+                    f"- `boundary2_reveal_consistent`: `{vs_gates.get('boundary2_reveal_consistent')}`",
+                    f"- `boundary2_utf8_span_unrecognized_zero`: `{vs_gates.get('boundary2_utf8_span_unrecognized_zero')}`",
+                    f"- `all_passed`: `{vs_gates.get('all_passed')}`",
+                ]
+            )
+
     lines.append("")
     return "\n".join(lines)
 
@@ -915,6 +1458,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--plugin-config", action="append", default=[], help="Optional per-plugin JSON config override '<plugin_id>=<json>' (repeatable).")
     parser.add_argument("--plugins-root", type=Path, default=None, help="Optional angryscan-plugins repo root for git SHA metadata.")
     parser.add_argument("--model-info", type=str, default=None, help="Optional JSON object string describing ML model provenance.")
+    parser.add_argument("--vectorscan-bench", type=Path, default=None, help="Optional bench_vectorscan.py JSON report path.")
+    parser.add_argument("--parity-gate", type=Path, default=None, help="Optional Vectorscan parity gate JSON report path.")
     parser.add_argument("--out-json", type=Path, required=True, help="Output sanitized baseline JSON path.")
     parser.add_argument("--out-md", type=Path, required=True, help="Output sanitized baseline Markdown path.")
     return parser
@@ -945,6 +1490,8 @@ def main(argv: list[str] | None = None) -> int:
             plugin_pubkeys=args.plugin_pubkey,
             plugin_configs=args.plugin_config,
             model_info=model_info_obj,
+            vectorscan_bench_path=args.vectorscan_bench,
+            parity_gate_path=args.parity_gate,
             plugins_root=args.plugins_root,
         )
         md_text = format_baseline_markdown(baseline)

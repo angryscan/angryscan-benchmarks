@@ -40,6 +40,7 @@ from _metrics import (  # noqa: E402
     prf_dict,
     wilson_ci,
 )
+from bench_vectorscan import sanitize_vectorscan_payload  # noqa: E402
 from eval_boundary1 import (  # noqa: E402
     ADS_PROFILE_BALANCED,
     ADS_PROFILE_HIGH_RECALL,
@@ -1063,6 +1064,88 @@ def _select_reveal_subset(
     return selected
 
 
+def _extract_engine_telemetry(summary: dict[str, Any]) -> dict[str, Any]:
+    """Extract sanitized engine telemetry from `angryscan scan --json` summary."""
+    raw_hgu = summary.get("hybrid_gave_up_count")
+    hybrid_gave_up_count: int | None = (
+        int(raw_hgu)
+        if isinstance(raw_hgu, int) and not isinstance(raw_hgu, bool)
+        else None
+    )
+    raw_ed = summary.get("engine_diagnostics")
+    engine_diagnostics = (
+        sanitize_vectorscan_payload(raw_ed) if isinstance(raw_ed, dict) else None
+    )
+
+    rust_tier: str | None = None
+    active_backends: list[dict[str, Any]] = []
+    estimated_rust_fallback_rules: int | None = None
+    if engine_diagnostics is not None:
+        rt = engine_diagnostics.get("rust_tier")
+        if isinstance(rt, str):
+            rust_tier = rt
+        raw_ab = engine_diagnostics.get("active_backends")
+        if isinstance(raw_ab, list):
+            active_backends = [b for b in raw_ab if isinstance(b, dict)]
+        raw_erf = engine_diagnostics.get("estimated_rust_fallback_rules")
+        if isinstance(raw_erf, int) and not isinstance(raw_erf, bool):
+            estimated_rust_fallback_rules = int(raw_erf)
+
+    return {
+        "hybrid_gave_up_count": hybrid_gave_up_count,
+        "rust_tier": rust_tier,
+        "active_backends": active_backends,
+        "estimated_rust_fallback_rules": estimated_rust_fallback_rules,
+        "engine_diagnostics": engine_diagnostics,
+    }
+
+
+def _validate_required_engine(
+    engine_telemetry: dict[str, Any],
+    *,
+    require_engine: str,
+    prof_name: str,
+) -> None:
+    """Enforce `--require-engine <backend_id>` on a single profile's engine telemetry."""
+    ed = engine_telemetry.get("engine_diagnostics")
+    if not isinstance(ed, dict):
+        raise RuntimeError(
+            f"--require-engine {require_engine!r} failed for profile {prof_name!r}: "
+            "missing engine_diagnostics in scan summary"
+        )
+    active_backends = engine_telemetry.get("active_backends") or []
+    matched_backends = [
+        b for b in active_backends if isinstance(b, dict) and b.get("backend_id") == require_engine
+    ]
+    if not matched_backends:
+        found_ids = [b.get("backend_id") for b in active_backends if isinstance(b, dict)]
+        raise RuntimeError(
+            f"--require-engine {require_engine!r} failed for profile {prof_name!r}: "
+            f"backend not active (active_backends={found_ids})"
+        )
+    for matched in matched_backends:
+        if matched.get("compact_fallback_active") is not False:
+            raise RuntimeError(
+                f"--require-engine {require_engine!r} failed for profile {prof_name!r}: "
+                f"compact_fallback_active={matched.get('compact_fallback_active')!r}"
+            )
+        frc = matched.get("fallback_rule_count")
+        if not isinstance(frc, int) or isinstance(frc, bool) or frc != 0:
+            raise RuntimeError(
+                f"--require-engine {require_engine!r} failed for profile {prof_name!r}: "
+                f"fallback_rule_count={frc!r} (expected 0)"
+            )
+    if "estimated_rust_fallback_rules" in engine_telemetry:
+        erf = engine_telemetry.get("estimated_rust_fallback_rules")
+    else:
+        erf = ed.get("estimated_rust_fallback_rules")
+    if not isinstance(erf, int) or isinstance(erf, bool) or erf != 0:
+        raise RuntimeError(
+            f"--require-engine {require_engine!r} failed for profile {prof_name!r}: "
+            f"estimated_rust_fallback_rules={erf!r} (expected 0)"
+        )
+
+
 def _run_reveal_sanity_check(
     *,
     angryscan_bin: Path,
@@ -1074,6 +1157,7 @@ def _run_reveal_sanity_check(
     plugin_bundles: Sequence[Path] = (),
     plugin_pubkey: str | Path | Sequence[str | Path] | None = None,
     plugin_configs: dict[str, dict[str, Any]] | None = None,
+    no_engines: bool = False,
     profile_toml: Path,
     pack_flags: Sequence[str],
     pubkey_flags: Sequence[str],
@@ -1117,6 +1201,7 @@ def _run_reveal_sanity_check(
             )
         _touch_private_file(reveal_stream_jsonl)
         subset_paths = [str(documents_dir / e["rel_path"]) for e in subset]
+        no_engines_flags = ["--no-engines"] if no_engines else []
         scan_cmd = [
             str(angryscan_bin),
             "--workspace",
@@ -1130,6 +1215,7 @@ def _run_reveal_sanity_check(
             "-o",
             str(reveal_stream_jsonl),
             "--save-store",
+            *no_engines_flags,
             *subset_paths,
             *pack_flags,
             *pubkey_flags,
@@ -1671,12 +1757,14 @@ def _collect_per_file_statuses(
     findings_by_rel: dict[str, list[dict[str, Any]]],
     batch_summary: dict[str, Any],
     cli_runner: CliRunner,
+    no_engines: bool = False,
 ) -> dict[str, tuple[int, int]]:
     """Run mandatory per-file `--json scan --no-store` checks and bounded fallback checks."""
     per_file_status: dict[str, tuple[int, int]] = {}
     checked_skipped = 0
     checked_errored = 0
     fallback_candidates: list[str] = []
+    no_engines_flags = ["--no-engines"] if no_engines else []
 
     def _check_one(rel: str) -> tuple[int, int]:
         ctl_cmd = [
@@ -1689,6 +1777,7 @@ def _collect_per_file_statuses(
             str(profile_toml),
             str(documents_dir / rel),
             "--no-store",
+            *no_engines_flags,
             *pack_flags,
             *pubkey_flags,
         ]
@@ -2006,6 +2095,8 @@ def _evaluate_synthetic_boundary2(
     plugin_dir: Path | Sequence[Path] | None = None,
     plugin_pubkey: str | Path | Sequence[str | Path] | None = None,
     plugin_configs: Sequence[str] = (),
+    no_engines: bool = False,
+    require_engine: str | None = None,
 ) -> dict[str, Any]:
     _check_synthetic_path_guard(manifest_path, label="--manifest")
     _check_synthetic_path_guard(documents_dir, label="--documents-dir")
@@ -2060,6 +2151,7 @@ def _evaluate_synthetic_boundary2(
     det_x_fmt_profiles: dict[str, Any] = {}
     locator_profiles: dict[str, Any] = {}
     telemetry_profiles: dict[str, Any] = {}
+    engine_telemetry_profiles: dict[str, Any] = {}
     scan_summaries: dict[str, Any] = {}
     misses: list[dict[str, Any]] = []
     reveal_check_report: dict[str, Any] = {"enabled": bool(check_reveal)}
@@ -2138,6 +2230,7 @@ def _evaluate_synthetic_boundary2(
                     telemetry_flags = ["--object-telemetry", str(telemetry_jsonl)]
 
                 hmac_flags = ["--include-value-hmac"] if include_value_hmac else []
+                no_engines_flags = ["--no-engines"] if no_engines else []
                 target_args = [str(p) for p in scan_targets]
                 scan_cmd = [
                     str(angryscan_bin),
@@ -2152,6 +2245,7 @@ def _evaluate_synthetic_boundary2(
                     "-o",
                     str(stream_jsonl),
                     "--no-store",
+                    *no_engines_flags,
                     *telemetry_flags,
                     *hmac_flags,
                     *target_args,
@@ -2162,14 +2256,27 @@ def _evaluate_synthetic_boundary2(
                 batch_res = _run_cli_checked(cli_runner, scan_cmd, context=f"angryscan scan ({prof_name})")
                 wall_ms = round((time.monotonic() - t0) * 1000.0, 2)
                 batch_summary = _parse_json_stdout(batch_res.stdout) or {}
+                eng_tel = _extract_engine_telemetry(batch_summary)
+                engine_telemetry_profiles[prof_name] = eng_tel
+                if require_engine:
+                    _validate_required_engine(
+                        eng_tel,
+                        require_engine=require_engine,
+                        prof_name=prof_name,
+                    )
                 skipped_by_reason = _normalize_skipped_by_reason(batch_summary.get("skipped_by_reason"))
                 if telemetry_jsonl is not None:
                     tel_summary = _summarize_object_telemetry(telemetry_jsonl)
                     telemetry_profiles[prof_name] = tel_summary
                     if not skipped_by_reason and tel_summary["by_skip_reason"]:
                         skipped_by_reason = dict(tel_summary["by_skip_reason"])
+                sanitized_batch_summary = dict(batch_summary)
+                if isinstance(sanitized_batch_summary.get("engine_diagnostics"), dict):
+                    sanitized_batch_summary["engine_diagnostics"] = sanitize_vectorscan_payload(
+                        sanitized_batch_summary["engine_diagnostics"]
+                    )
                 scan_summaries[prof_name] = {
-                    **batch_summary,
+                    **sanitized_batch_summary,
                     "skipped_by_reason": skipped_by_reason,
                     "wall_ms": wall_ms,
                 }
@@ -2202,6 +2309,7 @@ def _evaluate_synthetic_boundary2(
                     findings_by_rel=findings_by_rel,
                     batch_summary=batch_summary,
                     cli_runner=cli_runner,
+                    no_engines=no_engines,
                 )
 
                 txt_baseline_findings: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -2221,6 +2329,7 @@ def _evaluate_synthetic_boundary2(
                         "-o",
                         str(b_jsonl),
                         "--no-store",
+                        *no_engines_flags,
                         *[str(unique_txt_baselines[k]) for k in sorted(unique_txt_baselines)],
                         *pack_flags,
                         *pubkey_flags,
@@ -2264,6 +2373,7 @@ def _evaluate_synthetic_boundary2(
                         plugin_bundles=plugin_bundles,
                         plugin_pubkey=plugin_pubkey,
                         plugin_configs=parsed_plugin_configs,
+                        no_engines=no_engines,
                         profile_toml=profile_toml,
                         pack_flags=pack_flags,
                         pubkey_flags=pubkey_flags,
@@ -2310,6 +2420,7 @@ def _evaluate_synthetic_boundary2(
         "locator_summary": locator_profiles,
         "canonical_record_baseline_status": canonical_record_baseline_status,
         "scan_summaries": scan_summaries,
+        "engine_telemetry": engine_telemetry_profiles,
         "not_generated_missing_tool": {
             "total": len(missing_tool_entries),
             "by_support_tier": {k: dict(sorted(v.items())) for k, v in sorted(missing_by_tier_fmt.items())},
@@ -2330,6 +2441,7 @@ def _evaluate_synthetic_boundary2(
         "bundle_count": len(installed_bundle_names),
         "bundles_installed": list(installed_bundle_names),
         "pubkey_provided": bool(_normalize_plugin_pubkeys(plugin_pubkey)),
+        "no_engines": bool(no_engines),
     }
     if parsed_plugin_configs:
         plugin_meta["configs_applied"] = parsed_plugin_configs
@@ -2368,6 +2480,8 @@ def _evaluate_protected_external_boundary2(
     plugin_dir: Path | Sequence[Path] | None = None,
     plugin_pubkey: str | Path | Sequence[str | Path] | None = None,
     plugin_configs: Sequence[str] = (),
+    no_engines: bool = False,
+    require_engine: str | None = None,
 ) -> dict[str, Any]:
     if not external_dir.exists():
         raise FileNotFoundError(f"External corpus path not found: {external_dir}")
@@ -2400,6 +2514,7 @@ def _evaluate_protected_external_boundary2(
     profiles_out: dict[str, Any] = {}
     locator_profiles: dict[str, Any] = {}
     telemetry_profiles: dict[str, Any] = {}
+    engine_telemetry_profiles: dict[str, Any] = {}
 
     installed_bundle_names: list[str] = []
     tmp_dir_obj = tempfile.TemporaryDirectory(prefix="ads_eval_b2_prot_")
@@ -2438,6 +2553,7 @@ def _evaluate_protected_external_boundary2(
                 telemetry_flags = ["--object-telemetry", str(telemetry_jsonl)]
 
             hmac_flags = ["--include-value-hmac"] if include_value_hmac else []
+            no_engines_flags = ["--no-engines"] if no_engines else []
             scan_cmd = [
                 str(angryscan_bin),
                 "--workspace",
@@ -2451,6 +2567,7 @@ def _evaluate_protected_external_boundary2(
                 "-o",
                 str(stream_jsonl),
                 "--no-store",
+                *no_engines_flags,
                 *telemetry_flags,
                 *hmac_flags,
                 str(external_dir),
@@ -2461,6 +2578,14 @@ def _evaluate_protected_external_boundary2(
             res = _run_cli_checked(cli_runner, scan_cmd, context=f"protected angryscan scan ({prof_name})")
             wall_secs = max(time.monotonic() - t0, 1e-9)
             summary = _parse_json_stdout(res.stdout) or {}
+            eng_tel = _extract_engine_telemetry(summary)
+            engine_telemetry_profiles[prof_name] = eng_tel
+            if require_engine:
+                _validate_required_engine(
+                    eng_tel,
+                    require_engine=require_engine,
+                    prof_name=prof_name,
+                )
             skipped_by_reason = _normalize_skipped_by_reason(summary.get("skipped_by_reason"))
             if telemetry_jsonl is not None:
                 tel_summary = _summarize_object_telemetry(telemetry_jsonl)
@@ -2606,6 +2731,7 @@ def _evaluate_protected_external_boundary2(
 
     prot_diagnostics: dict[str, Any] = {
         "locator_summary": locator_profiles,
+        "engine_telemetry": engine_telemetry_profiles,
     }
     if object_telemetry:
         prot_diagnostics["object_telemetry"] = telemetry_profiles
@@ -2615,6 +2741,7 @@ def _evaluate_protected_external_boundary2(
         "bundle_count": len(installed_bundle_names),
         "bundles_installed": list(installed_bundle_names),
         "pubkey_provided": bool(_normalize_plugin_pubkeys(plugin_pubkey)),
+        "no_engines": bool(no_engines),
     }
     if parsed_plugin_configs:
         plugin_meta["configs_applied"] = parsed_plugin_configs
@@ -2668,6 +2795,8 @@ def evaluate_boundary2(
     plugin_dir: Path | Sequence[Path] | None = None,
     plugin_pubkey: str | Path | Sequence[str | Path] | None = None,
     plugin_configs: Sequence[str] = (),
+    no_engines: bool = False,
+    require_engine: str | None = None,
 ) -> dict[str, Any]:
     """Run Boundary 2 evaluation in `synthetic` or protected `tier_a`/`tier_c` mode."""
     if bootstrap_b < 1000:
@@ -2703,6 +2832,8 @@ def evaluate_boundary2(
             plugin_dir=plugin_dir,
             plugin_pubkey=plugin_pubkey,
             plugin_configs=plugin_configs,
+            no_engines=no_engines,
+            require_engine=require_engine,
         )
 
     if external_dir is not None:
@@ -2734,6 +2865,8 @@ def evaluate_boundary2(
         plugin_dir=plugin_dir,
         plugin_pubkey=plugin_pubkey,
         plugin_configs=plugin_configs,
+        no_engines=no_engines,
+        require_engine=require_engine,
     )
 
 
@@ -2921,6 +3054,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Repeatable per-plugin JSON configuration override applied via `angryscan plugin config <ID> --set ...`.",
     )
     parser.add_argument(
+        "--no-engines",
+        action="store_true",
+        help="Pass --no-engines to angryscan scan (force pure-Rust engine).",
+    )
+    parser.add_argument(
+        "--require-engine",
+        type=str,
+        default=None,
+        help="Fail unless engine backend `<backend_id>` is active with compact_fallback_active=false and fallback_rule_count=0.",
+    )
+    parser.add_argument(
         "--bootstrap-b",
         type=int,
         default=DEFAULT_BOOTSTRAP_B,
@@ -2980,6 +3124,8 @@ def main(argv: list[str] | None = None) -> int:
             plugin_dir=args.plugin_dir,
             plugin_pubkey=args.plugin_pubkey,
             plugin_configs=args.plugin_config,
+            no_engines=args.no_engines,
+            require_engine=args.require_engine,
         )
     except PrivacyPolicyError as exc:
         print(f"privacy error: {exc}", file=sys.stderr)
